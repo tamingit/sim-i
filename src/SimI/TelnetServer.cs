@@ -754,6 +754,25 @@ public sealed class TelnetServer : IAsyncDisposable
 
         /// <summary>The job the session's commands and programs run in: its library list, overrides and display.</summary>
         public JobState State { get; set; } = new();
+
+        /// <summary>The commands run from the command line, oldest first: the last <see cref="Retained"/>, for F9.</summary>
+        public List<string> History { get; } = [];
+
+        /// <summary>How many commands back F9 has gone (0 the last), or -1 when it hasn't.</summary>
+        public int Recalled { get; set; } = -1;
+
+        /// <summary>What the main menu's command line shows when it's next shown: a command F9 retrieved, or one F12 left.</summary>
+        public string? CommandLine { get; set; }
+
+        public const int Retained = 20;
+
+        /// <summary>Keeps a command run from the command line, for F9 (not again when it's the one before).</summary>
+        public void Remember(string command)
+        {
+            if (History.Count > 0 && History[^1] == command) return;
+            History.Add(command);
+            if (History.Count > Retained) History.RemoveAt(0);
+        }
     }
 
     /// <summary>
@@ -887,12 +906,42 @@ public sealed class TelnetServer : IAsyncDisposable
             if (result.Command is { } command)
             {
                 session.Panel = null;
+                // A prompted command is one run from the command line.
+                if (panel is CommandPromptPanel) session.Remember(command);
                 return Command(command, session);
             }
+            // F3 or F12 on a prompt: back to the command line, with the command as it was typed.
+            if (result.Next is null && panel is CommandPromptPanel cancelled) session.CommandLine = cancelled.Typed;
             session.Panel = result.Next;
             return (result.Next is null ? Screen.Main : Screen.Panel, result.Message);
         }
 
+        var typed = input.FieldAt(SelectionRow, SelectionColumn)?.Trim() ?? "";
+        session.CommandLine = null;
+        // F9: the command before the one retrieved last, round to the last again after the first.
+        if (aid == F9Aid)
+        {
+            if (session.History.Count == 0) return (Screen.Main, "No command to retrieve.");
+            session.Recalled = (session.Recalled + 1) % session.History.Count;
+            session.CommandLine = session.History[^(session.Recalled + 1)];
+            return (Screen.Main, null);
+        }
+        session.Recalled = -1;
+        // F4, or a command with ? before it: its prompt.
+        if (aid == F4Aid || aid == EnterAid && typed.StartsWith('?'))
+        {
+            var command = typed.TrimStart('?').Trim();
+            if (command.Length == 0) return (Screen.Main, "Type a command, then press F4 to prompt for its parameters.");
+            var (prompt, problem) = CommandPromptPanel.For(_machine, command, session.User);
+            if (prompt is null)
+            {
+                session.CommandLine = command;
+                return (Screen.Main, problem);
+            }
+            Log($"prompt {command.Split(' ', '(')[0].ToUpperInvariant()} by {session.User}");
+            session.Panel = prompt;
+            return (Screen.Panel, null);
+        }
         if (aid == F3Aid)
         {
             Log("sign-off (F3)");
@@ -900,7 +949,7 @@ public sealed class TelnetServer : IAsyncDisposable
         }
         if (aid == EnterAid)
         {
-            var text = input.FieldAt(SelectionRow, SelectionColumn)?.Trim() ?? "";
+            var text = typed;
             if (text == "90" || text.Equals("signoff", StringComparison.OrdinalIgnoreCase))
             {
                 Log("sign-off (SIGNOFF)");
@@ -927,7 +976,11 @@ public sealed class TelnetServer : IAsyncDisposable
                 Log("main menu: invalid option");
                 return (Screen.Main, $"Option {text} is not valid (placeholder)");
             }
-            if (text.Length > 0) return Command(text, session);
+            if (text.Length > 0)
+            {
+                session.Remember(text);
+                return Command(text, session);
+            }
         }
         return (Screen.Main, null);
     }
@@ -1023,7 +1076,7 @@ public sealed class TelnetServer : IAsyncDisposable
         Screen.ChangePassword => ChangePasswordScreen(message, PasswordField),
         Screen.Wide => WideScreen(),
         Screen.List1 or Screen.List2 or Screen.List3 => ListScreen(screen - Screen.List1, message),
-        _ => MainScreen(message),
+        _ => MainScreen(message, session.CommandLine),
     };
 
     // ---- screens ----
@@ -1086,7 +1139,11 @@ public sealed class TelnetServer : IAsyncDisposable
             Text("F3=Exit   F12=Cancel"),
             Message(message));
 
-    private static byte[] MainScreen(string? message) =>
+    /// <summary>The command line's length: as an IBM i's, from row 20 column 7 to row 21 column 79.</summary>
+    private const int CommandLength = 153;
+
+    /// <summary>The main menu, its command line showing <paramref name="command"/> (as changed, so Enter sends it) when there's one.</summary>
+    private static byte[] MainScreen(string? message, string? command = null) =>
         Screen5250(
             Header(0x18),
             Sba(1, 2),
@@ -1116,9 +1173,9 @@ public sealed class TelnetServer : IAsyncDisposable
             Sba(SelectionRow, 2),
             Text("===>"),
             Sba(SelectionRow, SelectionColumn - 1),
-            Sf(0x4000, 0x24, 60),
+            command is null ? Sf(0x4000, 0x24, CommandLength) : Join(Sf(0x4800, 0x24, CommandLength), Text(command.Length > CommandLength ? command[..CommandLength] : command)),
             Sba(22, 2),
-            Text("F3=Exit   F4=Prompt   F12=Cancel"),
+            Text("F3=Exit   F4=Prompt   F9=Retrieve   F12=Cancel"),
             Message(message));
 
     private const int ListPages = 3;

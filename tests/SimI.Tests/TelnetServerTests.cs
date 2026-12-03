@@ -62,7 +62,7 @@ public class TelnetServerTests
         var text = client.Text();
         Assert.Contains("MAIN", text);
         Assert.Contains("Selection or command", text);
-        Assert.Contains("F3=Exit   F4=Prompt   F12=Cancel", text);
+        Assert.Contains("F3=Exit   F4=Prompt   F9=Retrieve   F12=Cancel", text);
 
         var input = Assert.Single(host.Inputs);
         Assert.Equal(0xf1, input.Aid);

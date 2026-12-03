@@ -1,0 +1,6 @@
+             CMD        PROMPT('Run SQL Statements')
+             PARM       KWD(SRCFILE) TYPE(*CHAR) LEN(21) PROMPT('Source file') CHOICE('Name, library/name')
+             PARM       KWD(SRCMBR) TYPE(*CHAR) LEN(10) PROMPT('Source member') CHOICE('Name')
+             PARM       KWD(SRCSTMF) TYPE(*CHAR) LEN(100) CASE(*MIXED) PROMPT('Source stream file')
+             PARM       KWD(ERRLVL) TYPE(*DEC) LEN(2 0) DFT(10) PROMPT('Severity level') CHOICE('0-40')
+             PARM       KWD(DFTRDBCOL) TYPE(*NAME) LEN(10) DFT(*NONE) PROMPT('Default collection') CHOICE('Name, *NONE')

@@ -77,16 +77,26 @@ internal static class ClSource
     }
 }
 
-/// <summary>A command definition (CMD source): its parameters, as CRTCMD makes them.</summary>
+/// <summary>
+/// A command definition (CMD source): its parameters, as CRTCMD makes them. What prompting shows: its PROMPT text, the
+/// CHOICE text beside its field, (DSPINPUT(*NO)) a value that isn't shown as it's typed, how many values it takes (MAX: a
+/// list's values are separated by blanks) and (CASE(*MIXED)) whether its value keeps its case, so it's quoted.
+/// </summary>
 internal sealed record CommandParameter(string Keyword, string Type, int Length, int Decimals, string? Default, bool Restricted,
-    IReadOnlyList<string> Values, IReadOnlyList<string> Special, bool Required);
+    IReadOnlyList<string> Values, IReadOnlyList<string> Special, bool Required, string? Prompt = null, string? Choice = null, bool Hidden = false,
+    int Max = 1, bool Mixed = false);
 
-internal sealed record CommandDefinition(IReadOnlyList<CommandParameter> Parameters, IReadOnlyList<Diagnostic> Diagnostics)
+/// <summary>A command definition: its parameters, and the CMD statement's PROMPT text, the prompt screen's title.</summary>
+internal sealed record CommandDefinition(IReadOnlyList<CommandParameter> Parameters, IReadOnlyList<Diagnostic> Diagnostics, string? Prompt = null)
 {
     public static CommandDefinition Parse(string source)
     {
         var parameters = new List<CommandParameter>();
         var diagnostics = new List<Diagnostic>();
+        string? prompt = null;
+        // A quoted text keyword's text: PROMPT('Library').
+        static string? Quoted(ClCommand command, string keyword, int position) =>
+            command.Value(keyword, position) is { } raw ? ClCommand.Values(raw) is [var (t, _)] ? t : raw.Trim('\'') : null;
         foreach (var (line, text) in ClSource.Commands(source))
         {
             ClCommand command;
@@ -102,6 +112,7 @@ internal sealed record CommandDefinition(IReadOnlyList<CommandParameter> Paramet
             switch (command.Name)
             {
                 case "CMD":
+                    prompt = Quoted(command, "PROMPT", 0);
                     break;
                 case "PARM":
                 {
@@ -118,7 +129,9 @@ internal sealed record CommandDefinition(IReadOnlyList<CommandParameter> Paramet
                     var dft = command.Value("DFT", -1) is { } dv ? ClCommand.Values(dv) is [var (t, q)] ? (q ? t : t.ToUpperInvariant()) : dv : null;
                     parameters.Add(new CommandParameter(keyword, type, length, decimals, dft,
                         command.Value("RSTD", -1)?.ToUpperInvariant() == "*YES", values, special,
-                        int.TryParse(command.Value("MIN", -1), out var min) && min > 0));
+                        int.TryParse(command.Value("MIN", -1), out var min) && min > 0,
+                        Quoted(command, "PROMPT", -1), Quoted(command, "CHOICE", -1), command.Value("DSPINPUT", -1)?.ToUpperInvariant() == "*NO",
+                        int.TryParse(command.Value("MAX", -1), out var max) ? max : 1, command.Value("CASE", -1)?.ToUpperInvariant() == "*MIXED"));
                     break;
                 }
                 case "ELEM" or "QUAL" or "DEP" or "PMTCTL":
@@ -129,7 +142,7 @@ internal sealed record CommandDefinition(IReadOnlyList<CommandParameter> Paramet
                     break;
             }
         }
-        return new CommandDefinition(parameters, diagnostics);
+        return new CommandDefinition(parameters, diagnostics, prompt);
     }
 
     /// <summary>The values for the command processing program, one cell for each parameter, from the command as typed. Throws ClEscape for a value that isn't allowed.</summary>

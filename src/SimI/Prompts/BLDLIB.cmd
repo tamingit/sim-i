@@ -1,0 +1,8 @@
+             CMD        PROMPT('Build Library')
+             PARM       KWD(LIB) TYPE(*CHAR) LEN(65) MAX(50) DFT(*ALL) PROMPT('Library') CHOICE('Names, *ALL')
+             PARM       KWD(SRCFILE) TYPE(*NAME) LEN(10) DFT(*ALL) PROMPT('Source file') CHOICE('Name, *ALL')
+             PARM       KWD(SRCMBR) TYPE(*CHAR) LEN(10) DFT(*ALL) PROMPT('Source member') CHOICE('Name, generic*, *ALL')
+             PARM       KWD(OPTION) TYPE(*CHAR) LEN(8) RSTD(*YES) DFT(*CHANGED) VALUES(*CHANGED *ALL) PROMPT('Build option')
+             PARM       KWD(INIT) TYPE(*CHAR) LEN(4) RSTD(*YES) DFT(*NEW) VALUES(*NEW *YES *NO) PROMPT('Run initial.json')
+             PARM       KWD(TABLES) TYPE(*CHAR) LEN(9) RSTD(*YES) DFT(*KEEP) VALUES(*KEEP *RECREATE) PROMPT('Existing tables')
+             PARM       KWD(ARCAD) TYPE(*CHAR) LEN(4) RSTD(*YES) DFT(*YES) VALUES(*YES *NO) PROMPT('Build as ARCAD says')

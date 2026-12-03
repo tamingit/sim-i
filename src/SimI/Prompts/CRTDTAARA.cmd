@@ -1,0 +1,5 @@
+             CMD        PROMPT('Create Data Area')
+             PARM       KWD(DTAARA) TYPE(*CHAR) LEN(21) MIN(1) PROMPT('Data area') CHOICE('Name, library/name')
+             PARM       KWD(TYPE) TYPE(*CHAR) LEN(5) MIN(1) RSTD(*YES) VALUES(*CHAR *DEC *LGL) PROMPT('Type')
+             PARM       KWD(LEN) TYPE(*CHAR) LEN(8) PROMPT('Length') CHOICE('Length, decimals')
+             PARM       KWD(VALUE) TYPE(*CHAR) LEN(200) CASE(*MIXED) PROMPT('Initial value')

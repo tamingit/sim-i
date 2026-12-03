@@ -538,6 +538,11 @@ public sealed partial class Machine : IDisposable
             ProgramMessage(name, arguments, host);
             return;
         }
+        if (name is "QWCCVTDT" && library is null or "QSYS")
+        {
+            ConvertDateTime(arguments);
+            return;
+        }
         var o = Store.FindObject(library, name, "*PGM", DefaultLibrary(host.User))
             ?? throw new RpgHalt($"Program {name} in library {library ?? "*LIBL"} not found.", "CPF0001");
         var state = host.State;
@@ -1391,6 +1396,16 @@ public sealed partial class Machine : IDisposable
                 host.State.Overrides[file] = new PrinterOverride(name, command.Value("HOLD", -1)?.ToUpperInvariant() == "*YES", queue, data);
                 return new CommandResult(true, "");
             }
+            case "OVRMSGF":
+            {
+                // The message file a program names is looked for in TOMSGF first (one that isn't there yet can be named).
+                var file = command.Value("MSGF", 0)?.ToUpperInvariant() ?? "";
+                if (file.Length == 0) return Fail("Parameter MSGF required.", "CPD0072");
+                if (command.Value("TOMSGF", 1)?.ToUpperInvariant() is not { Length: > 0 } to) return Fail("Parameter TOMSGF required.", "CPD0072");
+                var (toLibrary, toName) = Qualified(to);
+                host.State.MessageFileOverrides[file] = toLibrary is null or "*LIBL" or "*CURLIB" ? toName : $"{toLibrary}/{toName}";
+                return new CommandResult(true, "");
+            }
             case "DLTOVR":
             {
                 var file = command.Value("FILE", 0)?.ToUpperInvariant() ?? "";
@@ -1398,10 +1413,11 @@ public sealed partial class Machine : IDisposable
                 {
                     host.State.Overrides.Clear();
                     host.State.DatabaseOverrides.Clear();
+                    host.State.MessageFileOverrides.Clear();
                     return new CommandResult(true, "");
                 }
-                // A printer file's override (OVRPRTF) or a database file's (OVRDBF).
-                return host.State.Overrides.Remove(file) | host.State.DatabaseOverrides.Remove(file)
+                // A printer file's override (OVRPRTF), a database file's (OVRDBF) or a message file's (OVRMSGF).
+                return host.State.Overrides.Remove(file) | host.State.DatabaseOverrides.Remove(file) | host.State.MessageFileOverrides.Remove(file)
                     ? new CommandResult(true, "") : Fail($"Override not found for file {file}.", "CPF9841");
             }
             case "CHKOBJ":
