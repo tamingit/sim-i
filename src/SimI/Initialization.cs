@@ -1,8 +1,8 @@
-// A library's initial.json: what Sim i does once, when a library first comes from the source folder, after its
+// A library's initial.json: what BLDLIB does once, when a library first comes from the source folder, after its
 // members are built. It's in the library's folder (CRMDEMO/initial.json), and has three parts, run in this order:
 //
 //   {
-//     "user": "QSECOFR",                     who the commands run as (the developer unless given; QSECOFR without one)
+//     "user": "QSECOFR",                     who the commands run as (the user running BLDLIB unless given)
 //     "users": [                             user profiles: made with CRTUSRPRF, or changed with CHGUSRPRF when there
 //       { "name": "CRMUSR1", "password": "Crm12345", "text": "Jordan Lee", "currentLibrary": "CRMDEMO",
 //         "initialProgram": "CRMDEMO/CRMMENU", "initialMenu": "*SIGNOFF" }
@@ -20,7 +20,7 @@
 // and "replace" (the default) clears the table first, as MBROPT(*REPLACE) does: false adds to it.
 //
 // When a step fails, the rest isn't run and the library isn't marked as initialized, so it's all tried again at the
-// next start. That's why users are changed when they're there, and data replaces what's in a table: a library's own
+// next BLDLIB. That's why users are changed when they're there, and data replaces what's in a table: a library's own
 // commands should be safe to run twice too. Libraries made before Sim i kept track count as initialized.
 
 using System.Text.Json;
@@ -72,7 +72,7 @@ public sealed partial class Machine
             log($"initialize: {library}, from {Path.GetRelativePath(root, file)}");
             if (InitializeLibrary(library, folder, file, user, log) is { } problem)
             {
-                log($"initialize: {library} not finished: {problem} It's tried again at the next start.");
+                log($"initialize: {library} not finished: {problem} It's tried again at the next BLDLIB.");
                 unfinished++;
                 continue;
             }

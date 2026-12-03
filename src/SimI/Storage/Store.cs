@@ -137,6 +137,8 @@ public sealed partial class Store : IDisposable
         {
             if (library != Current && IsLibraryName(library)) store._others.Add(library);
         }
+        // A library made before objects kept their copy members gets the table for them.
+        if (!temporary && store._others.Count > 0) store.Run(string.Concat(store._others.Select(l => CopyTable(l.ToLowerInvariant()))));
         // QGPL is always there.
         store.Run("INSERT INTO qgpl.qsim_library VALUES ('QGPL') ON CONFLICT DO NOTHING");
         store.SetSearchPath();
@@ -282,6 +284,9 @@ public sealed partial class Store : IDisposable
         -- one made after it starts as not, and is initialized when its source folder has an initial.json.
         ALTER TABLE qgpl.qsim_library ADD COLUMN IF NOT EXISTS initialized BOOLEAN NOT NULL DEFAULT TRUE;
         ALTER TABLE qgpl.qsim_library ALTER COLUMN initialized SET DEFAULT FALSE;
+        -- What BLDLIB last made each object from with an ARCAD recipe (CRTPGM, CRTBNDDIR ...): it's run again when that changes.
+        CREATE TABLE IF NOT EXISTS qgpl.qsim_recipe (
+            library TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (library, name, type));
         CREATE TABLE IF NOT EXISTS qgpl.sysdummy1 (ibmreqd CHAR(1) NOT NULL);
         INSERT INTO qgpl.sysdummy1 SELECT 'Y' WHERE NOT EXISTS (SELECT 1 FROM qgpl.sysdummy1);
         CREATE OR REPLACE VIEW sysibm.sysdummy1 AS SELECT ibmreqd FROM qgpl.sysdummy1;
@@ -332,6 +337,16 @@ public sealed partial class Store : IDisposable
         CREATE TABLE IF NOT EXISTS "{schema}".qsim_object (
             library TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, attribute TEXT NOT NULL, source TEXT NOT NULL,
             version BIGINT NOT NULL, PRIMARY KEY (library, name, type));
+        {CopyTable(schema)}
+        """;
+
+    /// <summary>
+    /// What each /COPY and /INCLUDE brought into an object when it was compiled, by what named it: the object keeps
+    /// it, as an IBM i's does, so changing a copy member changes a program only when the program is compiled again.
+    /// </summary>
+    private static string CopyTable(string schema) => $"""
+        CREATE TABLE IF NOT EXISTS "{schema}".qsim_copy (
+            name TEXT NOT NULL, type TEXT NOT NULL, include TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (name, type, include));
         """;
 
     // ---- libraries ----
@@ -639,11 +654,41 @@ public sealed partial class Store : IDisposable
     {
         lock (Gate)
         {
+            Run($"DELETE FROM {Schema(o.Library)}.qsim_copy WHERE name = @n AND type = @t", ("n", o.Name), ("t", o.Type));
             using var command = Command($"DELETE FROM {Schema(o.Library)}.qsim_object WHERE library = @l AND name = @n AND type = @t",
                 [("l", o.Library), ("n", o.Name), ("t", o.Type)]);
             return command.ExecuteNonQuery() > 0;
         }
     }
+
+    /// <summary>The recipe an object was last made from (a hash of it), or null.</summary>
+    public string? RecipeHash(string library, string name, string type) =>
+        Query("SELECT hash FROM qgpl.qsim_recipe WHERE library = @l AND name = @n AND type = @t", r => r.GetString(0),
+            ("l", library.ToUpperInvariant()), ("n", name.ToUpperInvariant()), ("t", type)).FirstOrDefault();
+
+    public void SaveRecipeHash(string library, string name, string type, string hash) =>
+        Run("""
+            INSERT INTO qgpl.qsim_recipe VALUES (@l, @n, @t, @h)
+            ON CONFLICT (library, name, type) DO UPDATE SET hash = excluded.hash
+            """, ("l", library.ToUpperInvariant()), ("n", name.ToUpperInvariant()), ("t", type), ("h", hash));
+
+    /// <summary>Keeps what each /COPY and /INCLUDE brought into an object as it's compiled, in place of what it had.</summary>
+    public void SaveCopies(string library, string name, string type, IReadOnlyDictionary<string, string> copies)
+    {
+        name = name.ToUpperInvariant();
+        lock (Gate)
+        {
+            Run($"DELETE FROM {Schema(library)}.qsim_copy WHERE name = @n AND type = @t", ("n", name), ("t", type));
+            foreach (var (include, source) in copies)
+                Run($"INSERT INTO {Schema(library)}.qsim_copy VALUES (@n, @t, @i, @s)", ("n", name), ("t", type), ("i", include), ("s", source));
+        }
+    }
+
+    /// <summary>What each /COPY and /INCLUDE brought into an object when it was compiled: none for one compiled before Sim i kept them.</summary>
+    public IReadOnlyDictionary<string, string> Copies(string library, string name, string type) =>
+        Query($"SELECT include, source FROM {Schema(library)}.qsim_copy WHERE name = @n AND type = @t",
+            r => (Include: r.GetString(0), Source: r.GetString(1)), ("n", name.ToUpperInvariant()), ("t", type))
+            .ToDictionary(c => c.Include, c => c.Source, StringComparer.Ordinal);
 
     // ---- users ----
 

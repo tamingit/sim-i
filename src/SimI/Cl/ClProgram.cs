@@ -433,6 +433,10 @@ internal sealed partial class ClProgram
         public DebugView Debug { get; }
         public object Frame { get; set; } = new DebugFrame(null);
         public int ReportedLine { get; set; }
+
+        /// <summary>The modules the program was bound from with it (CRTPGM): CALLPRC looks in them first.</summary>
+        public IReadOnlyList<StoredObject> Bound { get; init; } = [];
+
         /// <summary>The label a GOTO goes to.</summary>
         public string? Target { get; set; }
 
@@ -444,9 +448,9 @@ internal sealed partial class ClProgram
     }
 
     /// <summary>Runs the program with these arguments, by reference. Throws RpgHalt when it ends with an escape message.</summary>
-    public void Call(string name, IReadOnlyList<Cell> arguments, Machine machine, IJobHost host, int depth, string library = "")
+    public void Call(string name, IReadOnlyList<Cell> arguments, Machine machine, IJobHost host, int depth, string library = "", IReadOnlyList<StoredObject>? bound = null)
     {
-        var run = new Run(machine, host, depth, name, library);
+        var run = new Run(machine, host, depth, name, library) { Bound = bound ?? [] };
         // The debugger's stack: what this call adds comes off it when it returns.
         var debugMark = machine.Debugger.Enter();
         try
@@ -783,6 +787,15 @@ internal sealed partial class ClProgram
             case "RTVJOBA":
                 RetrieveJob(c, run);
                 return Flow.Next;
+            case "RTVNETA":
+                RetrieveNetwork(c, run);
+                return Flow.Next;
+            case "RTVGRPA":
+                RetrieveGroup(c, run);
+                return Flow.Next;
+            case "RTVUSRPRF":
+                RetrieveUserProfile(c, run);
+                return Flow.Next;
             case "CVTDAT":
                 ConvertDate(c, run);
                 return Flow.Next;
@@ -872,7 +885,7 @@ internal sealed partial class ClProgram
                 // A procedure a service program exports: the program's binding directories (DCLPRCOPT BNDDIR), then any.
                 var procedure = Values.ToText(Literal(c.Value("PRC", 0) ?? throw new ClEscape("CPD0072", "Parameter PRC required."), RpgType.Char(256))).Trim();
                 var arguments = Arguments(c.Value("PARM", 1) ?? "", run);
-                var service = run.Machine.FindExport(procedure, _bindingDirectories, run.Host, "")
+                var service = run.Machine.FindExport(procedure, _bindingDirectories, run.Host, "", run.Bound)
                     ?? throw new ClEscape("CPD0170", $"Procedure {procedure} not found: no service program exports it.");
                 try
                 {
@@ -913,7 +926,7 @@ internal sealed partial class ClProgram
                 var data = c.Value("MSGDTA", -1) is { } dta ? Values.ToText(Evaluate(dta, run)).TrimEnd() : "";
                 // A message from a message file: its text, with the message data for &1.
                 var described = id is not null && c.Value("MSGF", -1) is { } msgf
-                    ? run.Machine.MessageTemplateText(id, Values.ToText(Substitute(msgf, run)).Trim(), data) : null;
+                    ? run.Machine.MessageTemplateText(id, Values.ToText(Substitute(msgf, run)).Trim(), data, run.Host.State) : null;
                 var text = c.Value("MSG", 0) is { } msg ? Values.ToText(Evaluate(msg, run)).TrimEnd()
                     : described is not null ? described
                     : id is "CPF9898" or "CPF9897" ? data + (data.EndsWith('.') ? "" : ".")
@@ -1103,6 +1116,111 @@ internal sealed partial class ClProgram
             var variable = Variable(given, run);
             variable.Set(variable.Type.IsNumeric ? Values.ParseNumber(Values.ToText(value) is { Length: > 0 } t ? t : "0") : Values.ToText(value));
         }
+    }
+
+    /// <summary>Sets each CL variable a retrieve command names (KEYWORD(&amp;VAR)) to what <paramref name="value"/> gives for its keyword.</summary>
+    private static void Retrieve(ClCommand c, Run run, Func<string, object> value)
+    {
+        foreach (var (keyword, given) in c.Keyed)
+        {
+            if (!given.TrimStart().StartsWith('&')) continue;
+            var variable = Variable(given, run);
+            var text = Values.ToText(value(keyword));
+            variable.Set(variable.Type.IsNumeric ? Values.ParseNumber(text.Length > 0 ? text : "0") : text);
+        }
+    }
+
+    /// <summary>RTVNETA: the network attributes. Sim i is one system, SIMI (as QSYSNAME has it), in network APPN.</summary>
+    private static void RetrieveNetwork(ClCommand c, Run run) => Retrieve(c, run, keyword => keyword switch
+    {
+        "SYSNAME" or "PNDSYSNAME" or "LCLCPNAME" or "LCLLOCNAME" => "SIMI",
+        "LCLNETID" => "APPN",
+        "DFTMODE" => "BLANK",
+        "NODETYPE" => "*ENDNODE",
+        "DTACPR" or "DTACPRINM" => "*NONE",
+        "MAXINTSSN" => "200",
+        "RAR" => "0",
+        "NETSERVER" => "",
+        "ALRSTS" or "ALRPRIFP" => "*OFF",
+        "MSGQ" => "QSYSOPR",
+        "MSGQLIB" or "OUTQLIB" => "QSYS",
+        "OUTQ" => "QPRINT",
+        "JOBACN" => "*FILE",
+        "MAXHOP" => "16",
+        "DDMACC" => "*OBJAUT",
+        "PCSACC" => "*OBJAUT",
+        "DFTNETTYPE" => "*LCLNET",
+        "DFTCNNLST" => "QDCCNNLANY",
+        "ALWANYNET" => "*NO",
+        "ALWVRTAPPN" or "ALWHPRTWR" => "*NO",
+        "VRTAUTODEV" => "100",
+        "HPRPTHTMR" => "*NONE",
+        "ALWADDCLU" => "*NONE",
+        "MDMCNTRYID" => "US",
+        _ => "",
+    });
+
+    /// <summary>RTVGRPA: a job's group. Sim i's jobs aren't group jobs, which an IBM i says with *NONE.</summary>
+    private static void RetrieveGroup(ClCommand c, Run run) => Retrieve(c, run, keyword => keyword switch
+    {
+        "GRPJOB" or "PRVGRPJOB" or "MSGQ" => "*NONE",
+        "CTLCDE" => "-1",
+        _ => "",
+    });
+
+    /// <summary>RTVUSRPRF: a user profile's attributes, from Sim i's users (USRPRF, *CURRENT unless it says).</summary>
+    private static void RetrieveUserProfile(ClCommand c, Run run)
+    {
+        var named = (c.Value("USRPRF", 0) ?? "*CURRENT").Trim();
+        if (named.StartsWith('&')) named = Values.ToText(Variable(named, run).Get()).Trim();
+        var name = named.ToUpperInvariant() is "*CURRENT" or "" ? run.Host.User : named.ToUpperInvariant();
+        var user = run.Machine.Store.FindUser(name) ?? throw new ClEscape("CPF2204", $"User profile {name} not found.");
+        // A program or menu as LIB/NAME, or a special value: its name, and its library (blank for a special value).
+        static (string Name, string Library) Split(string qualified) =>
+            qualified.IndexOf('/') is var at and > 0 ? (qualified[(at + 1)..], qualified[..at]) : (qualified, qualified.StartsWith('*') ? "" : "*LIBL");
+        var (program, programLibrary) = Split(user.InitialProgram);
+        var (menu, menuLibrary) = Split(user.InitialMenu);
+        var authorities = user.SpecialAuthorities.Trim();
+        Retrieve(c, run, keyword => keyword switch
+        {
+            "RTNUSRPRF" => user.User,
+            "SPCAUT" => authorities.Length > 0 ? authorities : "*NONE",
+            "USRCLS" => authorities.Contains("*ALLOBJ") ? "*SECOFR" : "*USER",
+            "GRPPRF" => user.GroupProfile,
+            "SUPGRPPRF" => user.SupplementalGroups.Trim() is { Length: > 0 } groups ? groups : "*NONE",
+            "CURLIB" => user.DefaultLibrary,
+            "INLPGM" => program,
+            "INLPGMLIB" => programLibrary,
+            "INLMNU" => menu,
+            "INLMNULIB" => menuLibrary,
+            "TEXT" => user.Text,
+            "STATUS" => user.Status,
+            "PWDEXP" => user.PasswordExpired,
+            "OWNER" => "*USRPRF",
+            "GRPAUT" or "GRPAUTTYP" => "*NONE",
+            "LMTCPB" => "*NO",
+            "LMTDEVSSN" => "*SYSVAL",
+            "JOBD" => "QDFTJOBD",
+            "JOBDLIB" => "QGPL",
+            "PRTDEV" => "*WRKSTN",
+            "OUTQ" => "*WRKSTN",
+            "OUTQLIB" => "",
+            "MSGQ" => user.User,
+            "MSGQLIB" => "QUSRSYS",
+            "DLVRY" => "*NOTIFY",
+            "SEV" => "0",
+            "ATNPGM" or "SRTSEQ" or "LANGID" or "CNTRYID" or "CCSID" or "CHRIDCTL" or "SETJOBATR" or "LOCALE" => "*SYSVAL",
+            "ACGCDE" => "",
+            "NOTVLDSGN" => "0",
+            "PWDEXPITV" => "0",
+            "PWDCHGDAT" or "PRVSIGN" => DateTime.Now.ToString("yyMMdd", CultureInfo.InvariantCulture),
+            "DSPSGNINF" => "*NO",
+            "PWDCHGBLK" => "*SYSVAL",
+            "USROPT" => "*NONE",
+            "UID" or "GID" => "0",
+            "HOMEDIR" => $"/home/{user.User}",
+            _ => "",
+        });
     }
 
     /// <summary>The command with each &amp;VARIABLE outside a quoted string replaced by its value.</summary>

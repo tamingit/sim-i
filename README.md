@@ -54,7 +54,7 @@ This builds the images, starts PostgreSQL 17, waits until it's ready, then start
 - **5250:** any TN5250 client on `localhost` port 2323. With `examples/source`, enter `CALL DEMOCUST/CUSTMNT`.
 - **VS Code:** the debug server is on port 4711 (the extension is in `vscode/sim-i`).
 
-Change a member on your machine and restart (`docker compose restart sim-i`): only what changed is made again. The database, the IFS and the TLS certificate are kept in named volumes; `docker compose down -v` throws them away and starts clean.
+Build the source with `BLDLIB` at a 5250 command line (see [RPG](#rpg)); after you change a member on your machine, `BLDLIB` again makes only what changed. The database, the IFS and the TLS certificate are kept in named volumes; `docker compose down -v` throws them away and starts clean.
 
 **Without compose**, the same with plain `docker`:
 
@@ -122,7 +122,7 @@ Sim i runs RPG IV, free-form and fixed-form, against PostgreSQL. It has librarie
 - **Names:** a program, file or member named without a library is looked for in every library, `QGPL` first and then the rest by name (there's no library list to set). Name the library, as `CALL MYLIB/PROG`, to be sure. SQL does the same: `LIB.TABLE` and `LIB/TABLE` are that library's table, and a table with no library is looked for in each library, and made in `QGPL`. `QTEMP` is the database session's temporary schema, shared by every job and gone when Sim i stops.
 
 - **Getting source in:**
-  - **Folder:** `--source-dir` (or `SIM_I_SOURCE_DIR`) reads `.rpgle`, `.sqlrpgle`, `.rpgleinc`, `.dspf`, `.prtf`, `.sql`, `.clle` and `.cmd` files at start-up. Each folder directly in it is a library, made when it's missing, and a folder in that is the source file: `MYLIB/QRPGLESRC/prog.rpgle` is member `PROG` of `MYLIB/QRPGLESRC`. `#035` in a name, as ARCAD writes `#`, is read as `#`: `c#035inactive.rpgleinc` is member `C#INACTIVE`. A file directly in a library's folder goes in the source file its type usually has (`QRPGLESRC`, `QDDSSRC` or `QSQLSRC`), and a file directly in the source folder goes to `QGPL`. A member is named for its file. Members that are new or changed are saved, checked and created: copy members first, then SQL (scripts that create tables before scripts that fill them; a script that only drops isn't run), then display and printer files, then RPG programs (a `NOMAIN` module becomes a service program), then CL programs. Commands aren't created: `CRTCMD` names their program. Run again, nothing changes unless a file did. A library new to Sim i then runs the [`initial.json`](#initial) in its folder, once.
+  - **Folder:** `--source-dir` (or `SIM_I_SOURCE_DIR`) names the folder `BLDLIB` builds from: `.rpgle`, `.sqlrpgle`, `.rpgleinc`, `.dspf`, `.prtf`, `.sql`, `.clle` and `.cmd` files. Sim i doesn't read it at start-up: run `BLDLIB` (`LIB`, `SRCFILE`, `SRCMBR` narrow it; `OPTION(*ALL)` builds every member, not only what's new or changed; `INIT(*NEW | *YES | *NO)` runs a library's `initial.json`; `TABLES(*RECREATE)` drops a file's table and makes it again, empty, with what's over it, where `*KEEP` keeps it and warns). It lists what it did in spooled files `QPBLDOK`, `QPBLDWRN` and `QPBLDERR`. A library with ARCAD's metadata (a `.arcad` folder) is built as ARCAD builds it (`ARCAD(*NO)` turns that off): each member as the module or program ARCAD says, into the library its location (`*L01` ...) is, worked out from the source; then what ARCAD's generated CL makes, with `&O` and `&N` the object's library and name: data areas, data queues and binding directories (`.DTAARA`, `.DTAQ`, `.BNDDIR`), service programs (`.ILESRVPGM`), and programs bound from modules (`.ILEPGM`, and `NAME_TYPE.ile`, which binds member `NAME.TYPE`'s module with others). A program or service program bound from several modules finds their procedures first, and a binding directory's `*MODULE` entries count, as on an IBM i. Generated CL runs again when it changes or a module it binds was made again; a data area that's there is kept, as a table is. ARCAD's work library for generating objects (one whose members' objects all go to other libraries, such as `ARCGENTMP`) is left out unless it's named. Work management objects (job queues, subsystems) and the kinds of source Sim i doesn't build (SQL procedures, panel groups) are listed as warnings. Each folder directly in it is a library, made when it's missing, and a folder in that is the source file: `MYLIB/QRPGLESRC/prog.rpgle` is member `PROG` of `MYLIB/QRPGLESRC`. `#035` in a name, as ARCAD writes `#`, is read as `#`: `c#035inactive.rpgleinc` is member `C#INACTIVE`. A file directly in a library's folder goes in the source file its type usually has (`QRPGLESRC`, `QDDSSRC` or `QSQLSRC`), and a file directly in the source folder goes to `QGPL`. A member is named for its file. Members that are new or changed are saved, checked and created: copy members first, then SQL (scripts that create tables before scripts that fill them; a script that only drops isn't run), then display and printer files, then RPG programs (a `NOMAIN` module becomes a service program), then CL programs. Commands aren't created: `CRTCMD` names their program. A program keeps the copy members it was compiled with, as on an IBM i: a copy member that changed has `BLDLIB` compile every program that copies it again. Run again, nothing changes unless a file did. A library new to Sim i then runs the [`initial.json`](#initial) in its folder, once.
   - **5250:** option 5 on the main menu is System Options, and its option 3 (or `WRKMBRPDM`) lists members: 2 edits, 4 deletes, 5 shows the diagnostics, 14 compiles; F6 makes a new one. `STRSEU SRCFILE(QRPGLESRC) SRCMBR(NAME)` opens the editor directly. Source lines are 72 columns; line commands are `I` (insert after) and `D` (delete). F3 saves, F12 cancels.
 - **Checking:** saving a member checks it as an IBM i's compiler would, and records by line what's wrong, what Sim i can't run, and what it translated or ignored. RPG is checked for syntax, then for names, types, calls and flow (an undefined name, a number given to a character field, a condition that isn't an indicator, the wrong number of parameters, `LEAVE` outside a loop and the like). An error makes nothing, as on an IBM i: `CRTBNDRPG` fails with `RNS9310`, `CRTSQLRPGI` with `SQL9001`, and a program calling a procedure no service program exports isn't bound (`CPF5D04`). A program is still created with lines it can't run; reaching one ends the program with a message naming the line. [docs/rpg-support.md](docs/rpg-support.md) lists what's checked and what isn't supported. `--source-dir DIR --check` does only the checking, prints the findings and exits with code 3 when something is in error or isn't supported.
 - **Running:** `CALL PGM(NAME) PARM(...)` on the 5250 command line (the program's screens and `DSPLY` messages appear in the session) or through the remote command server. A program starts fresh on every call, as if it always ended with `*INLR` on.
@@ -174,7 +174,7 @@ dotnet run --project src/SimI -- --source-dir examples/source --print-port 8474
 # then sign on at port 2323 and enter: CALL DEMOCUST/CUSTMNT
 ```
 
-The CRM (library `CRMDEMO`, described in its README) is built by its own CL program, as on an IBM i. Its `initial.json` runs it, `CALL CRMDEMO/CRMBUILD PARM('*YES')`, the first time Sim i reads the library, and makes its three users, `CRMUSR1`, `CRMUSR2` and `CRMUSR3` (password `Crm12345`), whose sign-on goes straight to the CRM's menu and signs off when they leave it:
+The CRM (library `CRMDEMO`, described in its README) is built by its own CL program, as on an IBM i. Its `initial.json` runs it, `CALL CRMDEMO/CRMBUILD PARM('*YES')`, the first time `BLDLIB` builds the library, and makes its three users, `CRMUSR1`, `CRMUSR2` and `CRMUSR3` (password `Crm12345`), whose sign-on goes straight to the CRM's menu and signs off when they leave it:
 
 ```bash
 dotnet run --project src/SimI -- --source-dir examples/source --print-port 8474
@@ -184,7 +184,7 @@ dotnet run --project src/SimI -- --source-dir examples/source --print-port 8474
 
 <a id="initial"></a>**Initializing a library (`initial.json`)**
 
-A library's folder can hold `initial.json`, which Sim i runs once, at the start that first reads the library, after its members are built: users, then CL commands, then CSV files into tables. For example:
+A library's folder can hold `initial.json`, which `BLDLIB` runs once, the first time it builds the library, after its members are built: users, then CL commands, then CSV files into tables. For example:
 
 ```json
 {
@@ -198,9 +198,9 @@ A library's folder can hold `initial.json`, which Sim i runs once, at the start 
 ```
 
 - **`users`:** each is made with `CRTUSRPRF`, or changed with `CHGUSRPRF` when it's there. The keys are `name`, `password` (the profile's name when it's left out, as `*USRPRF` does), `text`, `currentLibrary`, `initialProgram`, `initialMenu`, `groupProfile`, `supplementalGroups`, `specialAuthorities` (a string, or a list of them), `status` and `passwordExpired`. The log names each user, never the password.
-- **`commands`:** each runs as typed on a command line, as the developer (`SIM_I_DEVELOPER_USER`; `QSECOFR` without one), or as `"user": "NAME"` at the top of the file says.
+- **`commands`:** each runs as typed on a command line, as the user who runs `BLDLIB`, or as `"user": "NAME"` at the top of the file says.
 - **`data`:** a CSV file in the library's folder into a table, as `CPYFRMIMPF` copies one: fields in the table's order, `"` around a field that holds a comma. The table is in this library unless qualified (`LIB/TABLE`). `"header": true` skips the first line; `"replace"` (true unless set to false) clears the table first, as `MBROPT(*REPLACE)` does.
-- **Once:** a library that finished is marked as initialized (`QSIM_LIBRARY.INITIALIZED`) and isn't run again, even if the file changes. When a step fails, the log says which and why, the rest isn't run, and it's all tried again at the next start, so a library's own commands should be safe to run twice. Libraries Sim i had before it kept track count as initialized. To run it again, delete the library (`DLTLIB`), or start with a new database (`docker compose down -v`).
+- **Once:** a library that finished is marked as initialized (`QSIM_LIBRARY.INITIALIZED`) and isn't run again, even if the file changes. When a step fails, the log says which and why, the rest isn't run, and it's all tried again at the next `BLDLIB`, so a library's own commands should be safe to run twice. Libraries Sim i had before it kept track count as initialized. To run it again, `BLDLIB LIB(name) INIT(*YES)`; `INIT(*NO)` doesn't run it.
 - **Its own library:** a folder with `initial.json` is a library even with no source in it, so a folder of users and data alone works.
 
 <a id="users"></a>**Users**
@@ -345,7 +345,7 @@ Then, in that folder:
 ```bash
 docker compose up -d                                       # start it, and again at each boot (restart: unless-stopped)
 docker compose logs -f sim-i                               # the start-up report on your source
-docker compose restart sim-i                               # read changed source again
+# build changed source: BLDLIB, at a 5250 command line
 docker compose pull && docker compose up -d                # move to the newest image of SIM_I_TAG
 docker compose cp sim-i:/certs/sim-i.crt .                 # the certificate for TLS clients to trust
 ```
@@ -387,7 +387,7 @@ Port 449 is below 1024, so outside a container Sim i needs root, or `CAP_NET_BIN
   - `--tls-cert`: the certificate for the TLS ports (default: one made for this run only).
   - `--tls-name`: another name or address for a certificate Sim i makes. Repeat it, or separate names with commas.
   - `--database`: the PostgreSQL database's connection string (`Host=...;Port=...;Database=...;Username=...;Password=...`). Required, except with `--check`, which makes a database of its own on that server (or the scratch server) and drops it after.
-  - `--source-dir`: a folder of source to read at start-up, a folder for each library (see [RPG](#rpg)).
+  - `--source-dir`: the folder of source `BLDLIB` builds from, a folder for each library (see [RPG](#rpg)).
   - `--check`: with `--source-dir`, only check the source, report what's in error or isn't supported and exit (code 3 when something is).
   - `--env-file`: the file of settings, such as the [users](#users) (default: `.env`, when there is one).
   - **Settings:** `.env` also sets the address and every port: `SIM_I_BIND`, `SIM_I_PORT`, `SIM_I_PRINT_PORT`, `SIM_I_SIGNON_PORT`, `SIM_I_COMMAND_PORT`, `SIM_I_FILE_PORT`, `SIM_I_MAPPER_PORT`, the five `SIM_I_*_TLS_PORT`s, `SIM_I_TLS_CERT`, `SIM_I_TLS_NAMES`, `SIM_I_DATABASE`, `SIM_I_SOURCE_DIR`, `SIM_I_IFS_DIR` and `SIM_I_WEB_PORT`. The options above win over them, and a blank port leaves that server off. The image sets its own address and ports, so they don't apply in Docker: publish the ports instead.
