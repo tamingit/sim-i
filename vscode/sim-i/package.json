@@ -30,6 +30,17 @@
           ".sqlrpgle",
           ".rpgleinc"
         ]
+      },
+      {
+        "id": "cl",
+        "aliases": [
+          "CL",
+          "CLLE"
+        ],
+        "extensions": [
+          ".clle",
+          ".clp"
+        ]
       }
     ],
     "breakpoints": [
@@ -41,6 +52,9 @@
       },
       {
         "language": "rpg"
+      },
+      {
+        "language": "cl"
       }
     ],
     "debuggers": [
@@ -50,7 +64,8 @@
         "languages": [
           "rpgle",
           "sqlrpgle",
-          "rpg"
+          "rpg",
+          "cl"
         ],
         "configurationAttributes": {
           "launch": {

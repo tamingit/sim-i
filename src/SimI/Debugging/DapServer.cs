@@ -9,7 +9,9 @@
 //              breakpoint it stops there, its screen waiting, until the debugger lets it go on.
 //
 // Breakpoints are set by source file: the file's name is the program's (CUSTMNT.sqlrpgle is
-// CUSTMNT), and its folder under the debugger's source root, when it has one, the library.
+// CUSTMNT, BRC002.clle is BRC002), and its folder under the debugger's source root, when it has one, the library.
+// RPG and CL programs are debugged alike: a CL program's variables are its &variables, and its breakpoint
+// conditions and debug console expressions are CL (&TOTAL *GT 100).
 
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -100,7 +102,7 @@ public sealed class DapServer : IAsyncDisposable
     }
 
     /// <summary>Something a debugger can open up: a scope, a structure or an array, in a call of a program.</summary>
-    private sealed record Handle(Interpreter Program, object Frame, Func<List<(string Name, Cell Cell)>> Children, Func<string, string> Path)
+    private sealed record Handle(IDebuggedProgram Program, object Frame, Func<List<(string Name, Cell Cell)>> Children, Func<string, string> Path)
     {
         public Dictionary<string, Cell> Cells { get; } = new(StringComparer.Ordinal);
     }
@@ -275,7 +277,7 @@ public sealed class DapServer : IAsyncDisposable
                         ["exceptionBreakpointFilters"] = new JsonArray(new JsonObject
                         {
                             ["filter"] = "errors", ["label"] = "Errors that end the program", ["default"] = true,
-                            ["description"] = "Stop where an RPG error (a decimal data error, an array index out of range, a file error with no handler) is about to end the program.",
+                            ["description"] = "Stop where an error is about to end the program: in RPG, a decimal data error, an array index out of range or a file error with no handler; in CL, an escape message no MONMSG takes.",
                         }),
                     };
                 case "launch" or "attach":
@@ -372,7 +374,7 @@ public sealed class DapServer : IAsyncDisposable
                     });
                     if (program.DebugProcedure(frame) is { } procedure) Scope($"Local ({procedure})", () => program.DebugLocals(frame));
                     Scope($"Program ({program.DebugName})", program.DebugGlobals);
-                    Scope("Indicators", program.DebugIndicators, expensive: true);
+                    if (program.Language == "RPG") Scope("Indicators", program.DebugIndicators, expensive: true);
                     return new JsonObject { ["scopes"] = scopes };
                 }
                 case "variables":
@@ -468,7 +470,7 @@ public sealed class DapServer : IAsyncDisposable
             }) { IsBackground = true, Name = "debugged program" }.Start();
         }
 
-        /// <summary>Whether the program runs in the user's 5250 session: as the launch request says, or else when it has a display file.</summary>
+        /// <summary>Whether the program runs in the user's 5250 session: as the launch request says, or else when it has screens.</summary>
         private bool InSession(JsonObject launch, string program)
         {
             if (terminals is null) return false;
@@ -476,14 +478,44 @@ public sealed class DapServer : IAsyncDisposable
             var slash = program.IndexOf('/');
             try
             {
-                var files = slash < 0 ? machine.FilesOf(null, program) : machine.FilesOf(program[..slash], program[(slash + 1)..]);
-                return files?.Any(f => !f.Database && f.Use == "display file") == true;
+                return HasScreens(slash < 0 ? null : program[..slash], slash < 0 ? program : program[(slash + 1)..], []);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 // Source that can't be read for its files: the program runs as one without screens.
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Whether a program shows screens: an RPG program with a display file, or a CL program that declares one (DCLF) or
+        /// calls a program that shows them, as a menu's CL does. Programs already looked at (<paramref name="seen"/>) aren't again.
+        /// </summary>
+        private bool HasScreens(string? library, string name, HashSet<string> seen)
+        {
+            name = name.ToUpperInvariant();
+            if (!seen.Add(name) || seen.Count > 25) return false;
+            if (machine.FilesOf(library, name)?.Any(f => !f.Database && f.Use == "display file") == true) return true;
+            if (machine.Store.FindObject(library, name, "*PGM") is not { Kind: "CLLE" } cl) return false;
+            foreach (var (_, text) in Cl.ClSource.Commands(cl.Source))
+            {
+                ClCommand command;
+                try
+                {
+                    command = ClCommand.Parse(text);
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+                var named = command.Name switch { "DCLF" => command.Value("FILE", 0), "CALL" => command.Value("PGM", 0), _ => null };
+                if (named?.Trim().Trim('\'') is not { Length: > 0 } target || target.StartsWith('&')) continue;
+                var (targetLibrary, targetName) = Machine.Qualified(target.ToUpperInvariant());
+                if (targetLibrary is "*LIBL" or "*CURLIB") targetLibrary = null;
+                if (command.Name == "DCLF" ? machine.Store.FindObject(targetLibrary, targetName, "*FILE") is { Kind: "DSPF" } : HasScreens(targetLibrary, targetName, seen))
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -562,7 +594,7 @@ public sealed class DapServer : IAsyncDisposable
         }
 
         /// <summary>A program's source for the debugger: the file it knows the program by, or else the source the program was made from.</summary>
-        private JsonObject SourceOf(Interpreter program)
+        private JsonObject SourceOf(IDebuggedProgram program)
         {
             var (name, library) = (program.DebugName, program.DebugLibrary);
             if (_paths.TryGetValue(name, out var known) && known.Count > 0)
@@ -595,7 +627,8 @@ public sealed class DapServer : IAsyncDisposable
                     HitCount = int.TryParse(Text(item, "hitCondition")?.Trim().TrimStart('>', '=', ' '), out var hits) ? hits : 0, LogMessage = Text(item, "logMessage"),
                 };
                 string? problem = null;
-                if (breakpoint.Condition is { Length: > 0 } condition)
+                // A CL program's condition is CL, checked when it's reached; an RPG program's is checked now.
+                if (breakpoint.Condition is { Length: > 0 } condition && !IsCl(path))
                 {
                     try
                     {
@@ -617,9 +650,12 @@ public sealed class DapServer : IAsyncDisposable
             return new JsonObject { ["breakpoints"] = answer };
         }
 
+        /// <summary>Whether a source file is CL (.clle, .clp): its expressions are CL's.</summary>
+        private static bool IsCl(string path) => Machine.TypeForExtension(System.IO.Path.GetExtension(path)) == "CLLE";
+
         // ---- variables ----
 
-        private (Interpreter Program, object Frame) FrameOf(int frameId)
+        private (IDebuggedProgram Program, object Frame) FrameOf(int frameId)
         {
             if (!_threads.TryGetValue(frameId / 10000, out var thread) || !thread.Stopped || frameId % 10000 >= thread.Stack.Count)
                 throw new InvalidOperationException("The job isn't stopped there any more.");
@@ -642,7 +678,7 @@ public sealed class DapServer : IAsyncDisposable
         }
 
         /// <summary>A handle to open a structure or an array up; 0 for a single value.</summary>
-        private int Open(Cell cell, Interpreter program, object frame, string path)
+        private int Open(Cell cell, IDebuggedProgram program, object frame, string path)
         {
             if (DebugValues.Children(cell).Count == 0) return 0;
             var qualified = cell.Type.Kind != RpgKind.Ds || cell.Type.Ds is { Qualified: true };
@@ -665,7 +701,7 @@ public sealed class DapServer : IAsyncDisposable
         private JsonObject DataBreakpointInfo(JsonObject arguments)
         {
             var name = Text(arguments, "name") ?? "";
-            Interpreter program;
+            IDebuggedProgram program;
             string expression;
             if (Number(arguments, "variablesReference") is > 0 and var reference)
             {
@@ -703,7 +739,7 @@ public sealed class DapServer : IAsyncDisposable
             {
                 value = program.DebugEvaluate(expression, frame);
             }
-            catch (Exception e) when (e is RpgError or RpgHalt or FormatException or InvalidCastException or RpgUnsupported or KeyNotFoundException or ArgumentException)
+            catch (Exception e) when (e is RpgError or RpgHalt or FormatException or InvalidCastException or RpgUnsupported or KeyNotFoundException or ArgumentException or Cl.ClEscape)
             {
                 throw new InvalidOperationException(e.Message);
             }
@@ -746,14 +782,14 @@ public sealed class DapServer : IAsyncDisposable
         }
 
         /// <summary>Gives a variable a value written as RPG writes it: a number, 'characters', *ON, another variable, an expression.</summary>
-        private static void Assign(Cell cell, string text, Interpreter program, object frame)
+        private static void Assign(Cell cell, string text, IDebuggedProgram program, object frame)
         {
             object value;
             try
             {
                 value = program.DebugEvaluate(text, frame);
             }
-            catch (Exception e) when (e is RpgError or RpgHalt or FormatException or RpgUnsupported)
+            catch (Exception e) when (e is RpgError or RpgHalt or FormatException or RpgUnsupported or Cl.ClEscape)
             {
                 // Characters typed without their quotes.
                 if (cell.Type.IsNumeric) throw new InvalidOperationException($"{text} isn't a number or an expression: {e.Message}");

@@ -133,9 +133,12 @@ public class DebugTests
             return set;
         }
 
+        /// <summary>The source file breakpoints are set in: the RPG program's, unless a test says another.</summary>
+        public string SourcePath { get; set; } = Path;
+
         public JsonObject Breakpoints(params (int Line, string? Condition)[] breakpoints) => Request("setBreakpoints", new JsonObject
         {
-            ["source"] = new JsonObject { ["path"] = Path },
+            ["source"] = new JsonObject { ["path"] = SourcePath },
             ["breakpoints"] = new JsonArray([.. breakpoints.Select(b => (JsonNode)new JsonObject { ["line"] = b.Line, ["condition"] = b.Condition })]),
         });
 
@@ -177,6 +180,125 @@ public class DebugTests
     }
 
     private static string Value(JsonObject variable) => variable["value"]!.GetValue<string>();
+
+    // A CL program: a loop, a subroutine, and a call of the RPG program above. Its lines are numbered at the right.
+    private const string ClProgram = """
+        PGM        PARM(&START)
+          DCL VAR(&START) TYPE(*DEC) LEN(5 0)
+          DCL VAR(&TOTAL) TYPE(*DEC) LEN(15 5)
+          DCL VAR(&I) TYPE(*DEC) LEN(3 0)
+          DCL VAR(&NAME) TYPE(*CHAR) LEN(10) VALUE('ACME')
+          CHGVAR VAR(&TOTAL) VALUE(&START)
+          DOFOR VAR(&I) FROM(1) TO(3)
+            CHGVAR VAR(&TOTAL) VALUE(&TOTAL + &I)
+          ENDDO
+          CALLSUBR SUBR(SHOW)
+          CALL PGM(DBGPGM) PARM(&TOTAL)
+          RETURN
+          SUBR SUBR(SHOW)
+            CHGVAR VAR(&NAME) VALUE('SHOWN')
+          ENDSUBR
+        ENDPGM
+        """;
+
+    private const int ClLoopLine = 8, ClCallSubrLine = 10, ClCallLine = 11, ClSubrLine = 14;
+    private const string ClPath = "/work/src/QGPL/QCLSRC/DBGCL.clp";
+
+    private static void CompileCl(Machine machine, string name, string source)
+    {
+        var member = new Member("QGPL", "QCLSRC", name, "CLLE", source);
+        machine.Save(member);
+        var compiled = machine.Compile(member);
+        Assert.True(compiled.Ok, compiled.Message);
+    }
+
+    [Fact]
+    public async Task ACLProgramStopsAtBreakpointsStepsThroughSubroutinesAndIntoRpgAndShowsItsVariables()
+    {
+        var (machine, server) = await Started();
+        await using var _ = server;
+        using var __ = machine;
+        CompileCl(machine, "DBGCL", ClProgram);
+        using var debugger = new Debugger(server.Port) { SourcePath = ClPath };
+        // A CL condition: the second time round the loop.
+        var set = debugger.Start("launch", new JsonObject { ["program"] = "QGPL/DBGCL", ["parms"] = new JsonArray(100) }, (ClLoopLine, "&I *EQ 2"));
+        Assert.True(set["breakpoints"]![0]!["verified"]!.GetValue<bool>(), set.ToJsonString());
+
+        var stop = debugger.Stopped();
+        Assert.Equal(("breakpoint", "DBGCL", ClLoopLine), (stop.Reason, stop.Name, stop.Line));
+        var variables = debugger.Variables(stop.Frame);
+        // A CL program has its &variables, and no indicators.
+        Assert.Equal(["Program"], variables.Keys);
+        Assert.Equal("101.00000", Value(variables["Program"]["&TOTAL"]));
+        Assert.Equal("2", Value(variables["Program"]["&I"]));
+        Assert.Equal("'ACME'", Value(variables["Program"]["&NAME"]));
+        Assert.DoesNotContain(debugger.Request("scopes", new JsonObject { ["frameId"] = stop.Frame })["scopes"]!.AsArray(), s => s!["name"]!.GetValue<string>() == "Indicators");
+        var frames = debugger.Request("stackTrace", new JsonObject { ["threadId"] = stop.Thread })["stackFrames"]!.AsArray();
+        Assert.Equal(ClPath, frames[0]!["source"]!["path"]!.GetValue<string>());
+        // Expressions are CL's; a hover's name without its & is the variable.
+        Assert.Equal("111.00000", debugger.Evaluate("&TOTAL + 10", stop.Frame));
+        Assert.Equal("101.00000", debugger.Evaluate("TOTAL", stop.Frame, "hover"));
+        Assert.Equal("'1'", debugger.Evaluate("&I *EQ 2 *AND &NAME *EQ 'ACME'", stop.Frame));
+
+        // The loop's one line again, the third time round.
+        debugger.Go(stop.Thread, "next");
+        var again = debugger.Stopped();
+        Assert.Equal(ClLoopLine, again.Line);
+        Assert.Equal("3", debugger.Evaluate("&I", again.Frame));
+        // A value changed from the console, as EVAL does it.
+        Assert.Equal("'BEFORE'", debugger.Evaluate("eval &NAME = 'BEFORE'", again.Frame, "repl"));
+
+        // Over to CALLSUBR, into the subroutine (a frame of its own), and out of it.
+        debugger.Go(again.Thread, "next");
+        var callSubr = debugger.Stopped();
+        Assert.Equal(ClCallSubrLine, callSubr.Line);
+        debugger.Go(callSubr.Thread, "stepIn");
+        var inSubr = debugger.Stopped();
+        Assert.Equal(("DBGCL.SHOW", ClSubrLine), (inSubr.Name, inSubr.Line));
+        Assert.Equal(["DBGCL.SHOW", "DBGCL"], debugger.Request("stackTrace", new JsonObject { ["threadId"] = inSubr.Thread })["stackFrames"]!.AsArray()
+            .Select(f => f!["name"]!.GetValue<string>()));
+        debugger.Go(inSubr.Thread, "stepOut");
+        var call = debugger.Stopped();
+        Assert.Equal(("DBGCL", ClCallLine), (call.Name, call.Line));
+        Assert.Equal("'SHOWN'", debugger.Evaluate("&NAME", call.Frame));
+
+        // Into the RPG program it calls: the CL call is below it on the stack.
+        debugger.Go(call.Thread, "stepIn");
+        var rpg = debugger.Stopped();
+        Assert.Equal("DBGPGM", rpg.Name);
+        Assert.Equal(["DBGPGM", "DBGCL"], debugger.Request("stackTrace", new JsonObject { ["threadId"] = rpg.Thread })["stackFrames"]!.AsArray()
+            .Select(f => f!["name"]!.GetValue<string>()));
+        Assert.Equal("106.00000", debugger.Evaluate("start", rpg.Frame));
+
+        debugger.Breakpoints();
+        debugger.Go(rpg.Thread);
+        Assert.Contains("DSPLY  118.00", debugger.OutputUntil("DSPLY"));
+        Assert.Equal(0, debugger.Event("exited")["exitCode"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task ACLErrorNoMonmsgTakesStopsTheProgramWhereItHappened()
+    {
+        var (machine, server) = await Started();
+        await using var _ = server;
+        using var __ = machine;
+        CompileCl(machine, "DBGCL", """
+            PGM
+              DCL VAR(&STEP) TYPE(*DEC) LEN(3 0) VALUE(1)
+              CALL PGM(NOSUCH)
+              MONMSG MSGID(CPF9999)
+              CHGVAR VAR(&STEP) VALUE(2)
+            ENDPGM
+            """);
+        using var debugger = new Debugger(server.Port) { SourcePath = ClPath };
+        debugger.Start("launch", new JsonObject { ["program"] = "DBGCL" });
+        var stop = debugger.Stopped();
+        Assert.Equal(("exception", "DBGCL", 3), (stop.Reason, stop.Name, stop.Line));
+        Assert.Contains("NOSUCH", stop.Body["text"]?.GetValue<string>() ?? stop.Body["description"]?.GetValue<string>() ?? "");
+        Assert.Equal("1", debugger.Evaluate("&STEP", stop.Frame));
+        debugger.Go(stop.Thread);
+        Assert.Equal(1, debugger.Event("exited")["exitCode"]!.GetValue<int>());
+    }
 
     [Fact]
     public async Task ABreakpointStopsALaunchedProgramAndShowsItsVariables()

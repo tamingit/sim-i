@@ -495,7 +495,7 @@ public sealed partial class Machine : IDisposable
             {
                 var cached = _clPrograms.GetValueOrDefault((o.Library, o.Name));
                 if (cached.Version != o.Version) _clPrograms[(o.Library, o.Name)] = cached = (o.Version, Cl.ClProgram.Parse(o.Source));
-                cached.Program.Call(name, arguments, this, host, depth);
+                cached.Program.Call(o.Name, arguments, this, host, depth, o.Library);
             }
             else new Interpreter(Parsed(o), name, this, host, depth, o.Library).Run(arguments);
             failure = null;

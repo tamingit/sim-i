@@ -1,5 +1,5 @@
-// The debugger's engine: what stops a running RPG program and shows what it holds. The
-// interpreter tells it of every statement it's about to run; when a debug session is watching that
+// The debugger's engine: what stops a running RPG or CL program and shows what it holds. The
+// interpreter (RPG's, or a CL program's call) tells it of every statement it's about to run; when a debug session is watching that
 // job and the statement is at a breakpoint (or the job is stepping, or a watched value changed),
 // the job's thread waits here until the session lets it go on. While it waits, the session reads
 // the job's call stack and variables, which nothing else is changing.
@@ -21,7 +21,7 @@ internal sealed class Breakpoint
     public string? Library { get; init; }
     public int Line { get; init; }
 
-    /// <summary>An RPG expression that has to be true for the job to stop, or null.</summary>
+    /// <summary>An expression (in the program's language, RPG or CL) that has to be true for the job to stop, or null.</summary>
     public string? Condition { get; init; }
 
     /// <summary>The job stops from this many times reaching the line on; 0 for every time.</summary>
@@ -44,9 +44,9 @@ internal sealed class DataBreakpoint
 }
 
 /// <summary>A call on a job's stack: the program running, its frame (the mainline's or a procedure's), and the line it's at.</summary>
-internal sealed class StackEntry(Interpreter program, object frame, int line)
+internal sealed class StackEntry(IDebuggedProgram program, object frame, int line)
 {
-    public Interpreter Program => program;
+    public IDebuggedProgram Program => program;
     public object Frame => frame;
     public int Line { get; set; } = line;
 }
@@ -167,7 +167,7 @@ internal sealed class DebugEngine
     }
 
     /// <summary>The interpreter is about to run a statement at this line.</summary>
-    public void Statement(Interpreter program, object frame, int line)
+    public void Statement(IDebuggedProgram program, object frame, int line)
     {
         var thread = Current(program.DebugHost);
         // The stack: this frame is on it (calls above it have returned), or it's a new call.
@@ -240,7 +240,7 @@ internal sealed class DebugEngine
     }
 
     /// <summary>An error is about to end the program: with a session that wants it, the job stops where it happened.</summary>
-    public void Failed(Interpreter program, string message)
+    public void Failed(IDebuggedProgram program, string message)
     {
         if (!Active || _current is not { } thread || thread.Engine != this || thread.Stack.Count == 0) return;
         if (SessionFor(thread) is not { BreakOnError: true } session) return;
@@ -277,7 +277,7 @@ internal sealed class DebugEngine
         thread.Go.Set();
     }
 
-    private static bool Holds(Interpreter program, object frame, string condition, DebugSession session)
+    private static bool Holds(IDebuggedProgram program, object frame, string condition, DebugSession session)
     {
         try
         {
@@ -292,7 +292,7 @@ internal sealed class DebugEngine
     }
 
     /// <summary>A logpoint's message, with each {expression} as its value.</summary>
-    private static string Interpolated(Interpreter program, object frame, string message) =>
+    private static string Interpolated(IDebuggedProgram program, object frame, string message) =>
         System.Text.RegularExpressions.Regex.Replace(message, @"\{([^{}]+)\}", m =>
         {
             try
