@@ -321,6 +321,277 @@ public class FixedFormTests
     }
 
     [Fact]
+    public void MoveFillsWithAFigurativeConstantAndMovesIntoEveryElementOfAnArray()
+    {
+        using var machine = Machine.Open();
+        var (shown, error) = Run(machine, "MOVEALL",
+        [
+            D("LM", "S", "5", ' ', "0", "DIM(3)"),
+            D("CODE", "S", "4", 'A', "", "INZ('ABCD')"),
+            D("NAMES", "S", "3", 'A', "", "DIM(2)"),
+            D("DASHES", "S", "4", 'A'),
+            D("ZEROS", "S", "2", 'A', "", "DIM(2) INZ('AB')"),
+            C("Z-ADD", factor2: "7", result: "LM(2)"),
+            // As BRR100 has it: *ZEROS into a whole numeric array.
+            C("MOVE", factor2: "*ZEROS", result: "LM"),
+            C("MOVE", factor2: "*ZEROS", result: "CODE"),
+            C("MOVE", factor2: "'XY'", result: "NAMES"),
+            C("MOVEL", factor2: "*ALL'-'", result: "DASHES"),
+            C("MOVEA", factor2: "*ZEROS", result: "ZEROS"),
+            C("MOVE", factor2: "*ON", result: "*IN50"),
+            C("DSPLY", factor1: "LM(2)"),
+            C("DSPLY", factor1: "CODE"),
+            C("DSPLY", factor1: "NAMES(2)"),
+            C("DSPLY", factor1: "DASHES"),
+            C("DSPLY", factor1: "ZEROS(2)"),
+            C("DSPLY", factor1: "*IN50"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["0", "0000", " XY", "----", "00", "1"], shown.Select(x => x.TrimEnd()));
+    }
+
+    [Fact]
+    public void AMoveThatFillsItsTargetDoesntReadWhatWasThere()
+    {
+        using var machine = Machine.Open();
+        var (shown, error) = Run(machine, "FILLDS",
+        [
+            // As SWC1000 has it: a zoned subfield of a data structure with no INZ, so blanks, not digits.
+            D("PRMIN", "DS"),
+            D("DTI8N", "", "8", ' ', "0", from: "1"),
+            D("DTI8A", "", "8", ' ', "", from: "1"),
+            D("SHORT", "DS"),
+            D("SHORTN", "", "8", ' ', "0", from: "1"),
+            C("Z-ADD", factor2: "11202026", result: "DTEIN", length: "8", decimals: "0"),
+            C("MOVE", factor2: "DTEIN", result: "DTI8N"),
+            C("DSPLY", factor1: "DTI8A"),
+            // A shorter value over blanks: what it doesn't cover is taken as zeros.
+            C("MOVE", factor2: "2026", result: "SHORTN"),
+            C("DSPLY", factor1: "SHORT"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["11202026", "00002026"], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
+    public void QwccvtdtConvertsADateFromOneFormatToAnotherAsSwc1000CallsIt()
+    {
+        using var machine = Machine.Open();
+        var (shown, error) = Run(machine, "CVTDATE",
+        [
+            D("APIIN", "DS"),
+            D("APICNT", "", "1", ' ', "", from: "1"),
+            D("API6N", "", "7", ' ', "0", from: "2"),
+            D("API8N", "", "8", ' ', "0", from: "1"),
+            D("APIOUT", "DS", "17"),
+            D("APO8N", "", "8", ' ', "0", from: "1"),
+            D("APO6N", "", "7", ' ', "0", from: "2"),
+            D("APO5N", "", "6", ' ', "0", from: "2"),
+            D("ERRCDE", "DS"),
+            D("BYTPRO", "", "4", 'B', "0", from: "1"),
+            D("BYTAVA", "", "8", 'B', "0", from: "5"),
+            D("EXCID", "", "15", ' ', "", from: "9"),
+            // MMDDYYYY to YYYYMMDD, with the error code cleared (so a failure is an error on the call).
+            C("MOVEL", factor2: "'*MDYY'", result: "FMTIN", length: "10"),
+            C("MOVEL", factor2: "'*YYMD'", result: "FMTOUT", length: "10"),
+            C("Z-ADD", factor2: "11202026", result: "API8N"),
+            C("CLEAR", result: "ERRCDE"),
+            C("CALL", factor2: "'QWCCVTDT'", lo: "40"),
+            C("PARM", result: "FMTIN"),
+            C("PARM", result: "APIIN"),
+            C("PARM", result: "FMTOUT"),
+            C("PARM", result: "APIOUT"),
+            C("PARM", result: "ERRCDE"),
+            C("DSPLY", factor1: "APO8N"),
+            // To CYYMMDD, and to CYYDDD.
+            C("MOVEL(P)", factor2: "'*YMD'", result: "FMTOUT"),
+            C("CALL", factor2: "'QWCCVTDT'", lo: "40"),
+            C("PARM", result: "FMTIN"),
+            C("PARM", result: "APIIN"),
+            C("PARM", result: "FMTOUT"),
+            C("PARM", result: "APIOUT"),
+            C("PARM", result: "ERRCDE"),
+            C("MOVE", factor2: "APO6N", result: "SIX", length: "6", decimals: "0"),
+            C("DSPLY", factor1: "SIX"),
+            C("MOVEL(P)", factor2: "'*JUL'", result: "FMTOUT"),
+            C("CALL", factor2: "'QWCCVTDT'", lo: "40"),
+            C("PARM", result: "FMTIN"),
+            C("PARM", result: "APIIN"),
+            C("PARM", result: "FMTOUT"),
+            C("PARM", result: "APIOUT"),
+            C("PARM", result: "ERRCDE"),
+            C("MOVE", factor2: "APO5N", result: "FIVE", length: "5", decimals: "0"),
+            C("DSPLY", factor1: "FIVE"),
+            // A date that isn't one: the call ends in error, so *IN40 is on.
+            C("Z-ADD", factor2: "13452026", result: "API8N"),
+            C("CALL", factor2: "'QWCCVTDT'", lo: "40"),
+            C("PARM", result: "FMTIN"),
+            C("PARM", result: "APIIN"),
+            C("PARM", result: "FMTOUT"),
+            C("PARM", result: "APIOUT"),
+            C("PARM", result: "ERRCDE"),
+            C("DSPLY", factor1: "*IN40"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["20261120", "261120", "26324", "1"], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
+    public void AnUnnamedProgramStatusStructureHasTheJobsUserAsBrr100ReadsIt()
+    {
+        using var machine = Machine.Open();
+        var job = new BatchJob("PAULL", CancellationToken.None);
+        Assert.True(machine.Run("RUNSQL SQL('create table qgpl.devctl (dc11id char(10) not null, dc11sl char(3) not null, primary key (dc11id))')", job).Ok);
+        Assert.True(machine.Run("RUNSQL SQL('insert into qgpl.devctl values (''PAULL'', ''001'')')", job).Ok);
+        var member = new Member("QGPL", "QRPGLESRC", "USERSDS", "SQLRPGLE", string.Join('\n',
+        [
+            Spec('H', (7, "DFTACTGRP(*NO) ACTGRP(*CALLER)")),
+            Spec('F', (7, "DEVCTL"), (17, "IF"), (22, "E"), (34, "K"), (36, "DISK")),
+            // As BRR100 has it: an unnamed program status structure (S in column 23), the user at 254 to 263.
+            Spec('D', (23, "SDS")),
+            D("SDSMSG", "", "168", ' ', "", from: "91"),
+            D("SDSUSR", "", "263", ' ', "", from: "254"),
+            C("MOVEL", factor2: "SDSUSR", result: "SHOWN", length: "12"),
+            C("DSPLY", factor1: "SHOWN"),
+            C("CHAIN", factor1: "SDSUSR", factor2: "DEVCTL", hi: "40"),
+            C("MOVE", factor2: "*IN40", result: "FOUND", length: "1"),
+            C("DSPLY", factor1: "FOUND"),
+            C("SETON", hi: "LR"),
+        ]) + "\n");
+        var found = machine.Save(member);
+        var compiled = machine.Compile(member);
+        Assert.True(compiled.Ok, $"{compiled.Message} {string.Join("; ", found.Where(d => d.Severity == Severity.Error).Select(d => $"line {d.Line}: {d.Message}"))}");
+        var result = machine.Run("CALL USERSDS", job);
+        Assert.True(result.Ok, result.Message);
+        Assert.Equal(["PAULL", "0"], job.Messages.Select(m => m.Trim()));
+    }
+
+    [Fact]
+    public void AFigurativeConstantAsAKeyIsTheKeyFieldsZerosOrBlanks()
+    {
+        using var machine = Machine.Open();
+        var job = new BatchJob("PRTUSER", CancellationToken.None);
+        Assert.True(machine.Run("RUNSQL SQL('create table qgpl.menuhd (mhsel decimal(3, 0) not null, mhtext char(10) not null, primary key (mhsel))')", job).Ok);
+        Assert.True(machine.Run("RUNSQL SQL('insert into qgpl.menuhd values (0, ''DEFAULT''), (5, ''FIVE'')')", job).Ok);
+        Assert.True(machine.Run("RUNSQL SQL('create table qgpl.codes (cdkey char(2) not null, cdtext char(10) not null, primary key (cdkey))')", job).Ok);
+        Assert.True(machine.Run("RUNSQL SQL('insert into qgpl.codes values (''  '', ''BLANK''), (''AA'', ''AYE'')')", job).Ok);
+        var (shown, error) = Run(machine, "ZEROKEY",
+        [
+            Spec('F', (7, "MENUHD"), (17, "IF"), (22, "E"), (34, "K"), (36, "DISK")),
+            Spec('F', (7, "CODES"), (17, "IF"), (22, "E"), (34, "K"), (36, "DISK")),
+            // As BRR100 has it: the default menu heading, the one keyed zero.
+            C("CHAIN", factor1: "*ZEROS", factor2: "MENUHD", hi: "97"),
+            C("DSPLY", factor1: "MHTEXT"),
+            C("CHAIN", factor1: "*BLANKS", factor2: "CODES", hi: "97"),
+            C("DSPLY", factor1: "CDTEXT"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["DEFAULT", "BLANK"], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
+    public void AnArraySubfieldsPositionsSpanTheWholeArrayAsBrr100ReadsAMenuOption()
+    {
+        using var machine = Machine.Open();
+        var (shown, error) = Run(machine, "MENUOPT",
+        [
+            // As BRR100 has them: the command line a character at a time, and a 5-digit number over 5 one-character elements.
+            D("", "DS"),
+            D("C1", "", "74", ' ', "", "DIM(74)", from: "1"),
+            D("CMD", "", "73", ' ', "", from: "1"),
+            D("", "DS"),
+            D("C2", "", "5", ' ', "", "DIM(5)", from: "1"),
+            D("CN", "", "5", ' ', "0", from: "1"),
+            // DIM on the line after the positions, as BRR100 writes it.
+            D("", "DS"),
+            D("C4", "", "5", ' ', "", from: "1"),
+            Spec('D', (44, "DIM(5)")),
+            D("CA4", "", "5", ' ', "", from: "1"),
+            C("MOVEL", factor2: "'12345'", result: "CA4"),
+            C("MOVE", factor2: "C4(3)", result: "THREE", length: "1"),
+            C("DSPLY", factor1: "THREE"),
+            C("MOVEL", factor2: "'1000'", result: "CMD"),
+            C("MOVE", factor2: "*ZEROS", result: "C2"),
+            // The number's digits, right to left, into C2's last elements.
+            C("Z-ADD", factor2: "4", result: "X", length: "3", decimals: "0"),
+            C("Z-ADD", factor2: "5", result: "Z", length: "3", decimals: "0"),
+            C("DOWGT", factor1: "X", factor2: "0"),
+            C("MOVEA", factor2: "C1(X)", result: "C2(Z)"),
+            C("SUB", factor2: "1", result: "X"),
+            C("SUB", factor2: "1", result: "Z"),
+            C("ENDDO"),
+            C("DSPLY", factor1: "CN"),
+            C("MOVE", factor2: "C1(2)", result: "ONE", length: "1"),
+            C("DSPLY", factor1: "ONE"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["3", "1000", "0"], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
+    public void SetllsEqualIndicatorIsItsOwnWhenItNamesARecordFormatAsBrr100Does()
+    {
+        using var machine = Machine.Open();
+        var job = new BatchJob("PAULL", CancellationToken.None);
+        // Files whose record formats aren't their names, as B@41P's is B@41 and B@31P's B@31.
+        foreach (var (file, format) in new[] { ("USRSECP", "USRSEC"), ("PWDSECP", "PWDSEC") })
+        {
+            machine.Save(new Member("QGPL", "QDDSSRC", file, "PF", $"     A          R {format}\n     A            CMDNO          5P 0\n     A            WHAT           4A\n     A          K CMDNO\n"));
+            Assert.True(machine.Run($"CRTPF FILE(QGPL/{file}) SRCFILE(QGPL/QDDSSRC)", job).Ok);
+        }
+        Assert.True(machine.Run("RUNSQL SQL('insert into qgpl.usrsecp values (1000, ''U'')')", job).Ok);
+        Assert.True(machine.Run("RUNSQL SQL('insert into qgpl.pwdsecp values (3110, ''PW'')')", job).Ok);
+        var (shown, error) = Run(machine, "EQUALS",
+        [
+            Spec('F', (7, "USRSECP"), (17, "IF"), (22, "E"), (34, "K"), (36, "DISK")),
+            Spec('F', (7, "PWDSECP"), (17, "IF"), (22, "E"), (34, "K"), (36, "DISK")),
+            C("Z-ADD", factor2: "1000", result: "SEL", length: "5", decimals: "0"),
+            // A match on one file sets 90 on; no match on the other, after it, sets it off again.
+            C("SETLL", factor1: "SEL", factor2: "USRSEC", eq: "90"),
+            C("MOVE", factor2: "*IN90", result: "FIRST", length: "1"),
+            C("SETLL", factor1: "SEL", factor2: "PWDSEC", eq: "90"),
+            C("MOVE", factor2: "*IN90", result: "SECOND", length: "1"),
+            C("DSPLY", factor1: "FIRST"),
+            C("DSPLY", factor1: "SECOND"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        Assert.Equal(["1", "0"], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
+    public void TheJobDateWordsAreTodaysDate()
+    {
+        using var machine = Machine.Open();
+        var echo = new Member("QGPL", "QRPGLESRC", "ECHODATE", "RPGLE", "**FREE\ndcl-pi *n;\n  d zoned(8 : 0);\nend-pi;\ndsply %char(d);\nreturn;\n");
+        machine.Save(echo);
+        Assert.True(machine.Compile(echo).Ok);
+        var (shown, error) = Run(machine, "TODAY",
+        [
+            D("NUM", "S", "8", 'S', "0"),
+            D("CHR", "S", "8", 'A'),
+            D("YR", "S", "4", 'S', "0"),
+            C("Z-ADD", factor2: "*DATE", result: "NUM"),
+            C("MOVE", factor2: "*DATE", result: "CHR"),
+            C("MOVE", factor2: "*YEAR", result: "YR"),
+            C("DSPLY", factor1: "CHR"),
+            C("DSPLY", factor1: "YR"),
+            // As BRR100 has it: *DATE passed by PARM's factor 2.
+            C("CALL", factor2: "'ECHODATE'"),
+            C("PARM", factor2: "*DATE", result: "NUM"),
+            C("SETON", hi: "LR"),
+        ]);
+        Assert.True(error is null, error);
+        var today = DateTime.Now;
+        Assert.Equal([today.ToString("MMddyyyy"), today.ToString("yyyy"), decimal.Parse(today.ToString("MMddyyyy")).ToString()], shown.Select(x => x.Trim()));
+    }
+
+    [Fact]
     public void FreeFormUsesKeyListsAndTheSpecialFields()
     {
         using var machine = Machine.Open();

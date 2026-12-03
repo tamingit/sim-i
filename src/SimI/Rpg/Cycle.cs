@@ -322,6 +322,23 @@ internal sealed partial class Interpreter
 
     // ---- MOVE, MOVEL and MOVEA ----
 
+    /// <summary>
+    /// The job's date as fixed form's special words have it, with the digits each is: *DATE (8, as *MDY: MMDDYYYY, as
+    /// UDATE has it), *YEAR (4), *MONTH and *DAY (2). Null for any other name.
+    /// </summary>
+    private static (decimal Value, RpgType Type)? JobDate(string name)
+    {
+        var today = DateTime.Now;
+        return name switch
+        {
+            "*DATE" => (today.Month * 1000000m + today.Day * 10000m + today.Year, RpgType.Number(8, 0)),
+            "*YEAR" => (today.Year, RpgType.Number(4, 0)),
+            "*MONTH" => (today.Month, RpgType.Number(2, 0)),
+            "*DAY" => (today.Day, RpgType.Number(2, 0)),
+            _ => null,
+        };
+    }
+
     /// <summary>A value as MOVE sees it: characters, a number's zoned digits, or a date in a format.</summary>
     private static string Image(object value, RpgType? type, string? format) => value switch
     {
@@ -342,7 +359,33 @@ internal sealed partial class Interpreter
             MoveArray(target, sourceValue, move.Pad);
             return;
         }
-        var sourceType = IsVariable(move.Source) && Find(Root(move.Source), frame) is not null ? Locate(move.Source, frame).Type : null;
+        var sourceType = IsVariable(move.Source) && Find(Root(move.Source), frame) is not null ? Locate(move.Source, frame).Type
+            : move.Source is SpecialExpr special && JobDate(special.Name) is { } date ? date.Type : null;
+        // An array: each element, from the same element of an array, or else from the one value.
+        if (target.Elements is { } elements)
+        {
+            var from = sourceValue is Cell { Elements: { } sources } ? sources : null;
+            for (var i = 0; i < (from is null ? elements.Length : Math.Min(elements.Length, from.Length)); i++)
+                MoveInto(elements[i], from is null ? sourceValue : from[i].Get(), from is null ? sourceType : from[i].Type, move);
+            return;
+        }
+        MoveInto(target, sourceValue, sourceType, move);
+    }
+
+    /// <summary>MOVE or MOVEL into one field (or an array's element).</summary>
+    private static void MoveInto(Cell target, object sourceValue, RpgType? sourceType, MoveStmt move)
+    {
+        // A figurative constant (*ZEROS, *BLANKS, *ALL'x', *HIVAL ...) is as long as the target: it fills it. *BLANKS,
+        // *ON and *OFF into a number (which an IBM i's compiler doesn't take) are moved as the characters they are.
+        if (sourceValue is SpecialValue special)
+        {
+            if (!(target.Type.IsNumeric && special.Name is "*BLANK" or "*BLANKS" or "*ON" or "*OFF"))
+            {
+                target.Set(Values.Convert(special, target.Type));
+                return;
+            }
+            sourceValue = Values.ToText(special);
+        }
         if (target.Type.Kind is RpgKind.Date or RpgKind.Time or RpgKind.Timestamp)
         {
             var text = Image(sourceValue, sourceType, move.Format);
@@ -356,8 +399,11 @@ internal sealed partial class Interpreter
         }
         var source = Image(sourceValue, sourceType, move.Format);
         var length = target.Type.IsNumeric ? target.Type.Length : target.Type.Kind == RpgKind.Varchar ? target.Type.Length : Values.ByteLength(target.Type);
-        var current = target.Type.IsNumeric ? Zoned(target.Get(), target.Type) : Values.ToText(target.Get()).PadRight(length);
-        if (move.Pad) current = new string(target.Type.IsNumeric ? '0' : ' ', length);
+        // What's there is read only when the source doesn't cover it all, as on an IBM i: a field that isn't a number
+        // yet (a data structure's subfield, blanks until it's set) can be moved into. Blanks in one count as zeros.
+        var current = move.Pad || source.Length >= length ? new string(target.Type.IsNumeric ? '0' : ' ', length)
+            : target.Type.IsNumeric ? CurrentDigits(target, length)
+            : Values.ToText(target.Get()).PadRight(length);
         string result;
         if (move.Kind == "MOVE")
         {
@@ -375,9 +421,31 @@ internal sealed partial class Interpreter
         else target.Set(target.Type.Kind == RpgKind.Varchar ? result.TrimEnd() : result);
     }
 
+    /// <summary>A number's zoned digits, or zeros when what's in its storage isn't a number (blanks in a data structure).</summary>
+    private static string CurrentDigits(Cell target, int length)
+    {
+        try
+        {
+            return Zoned(target.Get(), target.Type);
+        }
+        catch (RpgError e) when (e.Status == 907)
+        {
+            return new string('0', length);
+        }
+    }
+
     /// <summary>MOVEA: arrays (or fields) as the characters they make, moved left-justified, element by element.</summary>
     private static void MoveArray(Cell target, object source, bool pad)
     {
+        // A figurative constant fills every element.
+        if (source is SpecialValue special)
+        {
+            foreach (var cell in target.Elements ?? [target])
+            {
+                if (!(cell.Type.IsNumeric && special.Name is "*BLANK" or "*BLANKS" or "*ON" or "*OFF")) cell.Set(Values.Convert(special, cell.Type));
+            }
+            return;
+        }
         var text = source is Cell { Elements: { } elements } ? string.Concat(elements.Select(e => Image(e.Get(), e.Type, null))) : Image(source, null, null);
         if (target.Elements is { } into)
         {

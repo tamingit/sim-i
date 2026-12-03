@@ -295,7 +295,8 @@ internal sealed partial class Interpreter
             case "%FOUND":
                 return args is [NameExpr { Name: var foundFile }] && DiskFor(foundFile) is { } foundDisk ? foundDisk.Found : _found;
             case "%EQUAL":
-                return args is [NameExpr { Name: var equalFile }] && DiskFor(equalFile) is { } equalDisk ? equalDisk.Equal : _disks.Values.Any(d => d.Equal);
+                // Without a file (or a record format the translation didn't name): the last SETLL's or SETGT's, whichever file it was on.
+                return args is [NameExpr { Name: var equalFile }] && DiskFor(equalFile) is { } equalDisk ? equalDisk.Equal : _equal;
             case "%ERROR":
                 return _error;
             case "%STATUS":

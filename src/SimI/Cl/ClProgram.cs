@@ -242,7 +242,7 @@ internal sealed partial class ClProgram
     [
         "PGM", "ENDPGM", "DCL", "DCLF", "DCLPRCOPT", "COPYRIGHT", "IF", "ELSE", "DO", "ENDDO", "SELECT", "WHEN", "OTHERWISE", "ENDSELECT", "DOWHILE", "DOUNTIL",
         "DOFOR", "LEAVE", "ITERATE", "SUBR", "ENDSUBR", "RTNSUBR", "CALLSUBR", "MONMSG", "CHGVAR", "CALL", "CALLPRC", "SNDPGMMSG", "RETURN", "GOTO",
-        "RCVF", "SNDF", "SNDRCVF", "RCVMSG", "RTVJOBA", "RTVSYSVAL", "RTVDTAARA", "CHGDTAARA",
+        "RCVF", "SNDF", "SNDRCVF", "RCVMSG", "RTVJOBA", "RTVSYSVAL", "RTVDTAARA", "CHGDTAARA", "RTVNETA", "RTVGRPA", "RTVUSRPRF",
     ];
 
     /// <summary>The labels before the command last taken (a label can be on a line of its own).</summary>
