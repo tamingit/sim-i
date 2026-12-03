@@ -16,6 +16,100 @@ public class ClTests
     }
 
     [Fact]
+    public void TheJobNetworkGroupAndUserProfileAttributesAreRetrievedAsBrc002Does()
+    {
+        using var machine = Machine.Open();
+        var admin = new BatchJob("QSECOFR", CancellationToken.None);
+        Assert.True(machine.Run("CRTUSRPRF USRPRF(BUYERS) PASSWORD(*NONE)", admin).Ok);
+        Assert.True(machine.Run("CRTUSRPRF USRPRF(ANA) PASSWORD(Secret12) GRPPRF(BUYERS) INLPGM(QGPL/MENU) TEXT('Ana Lima')", admin).Ok);
+        // BRC002 as it is: the terminal (the job's name), the user, the group profile, the system and the group job.
+        var brc002 = new Member("QGPL", "QCLLESRC", "BRC002", "CLLE", """
+                         PGM        PARM(&TERMID &USER &GROUP &SYSTEM &GRPJOB)
+                         DCL        VAR(&TERMID) TYPE(*CHAR) LEN(10)
+                         DCL        VAR(&USER) TYPE(*CHAR) LEN(10)
+                         DCL        VAR(&GROUP) TYPE(*CHAR) LEN(10)
+                         DCL        VAR(&SYSTEM) TYPE(*CHAR) LEN(10)
+                         DCL        VAR(&COPYR) TYPE(*CHAR) LEN(64) +
+                                      VALUE('COPYRIGHT BUTLER AND CURLESS +
+                                      ASSOCIATES')
+                         DCL        VAR(&GRPJOB) TYPE(*CHAR) LEN(10)
+                         RTVJOBA    JOB(&TERMID) USER(&USER)
+                         RTVNETA    SYSNAME(&SYSTEM)
+                         RTVGRPA    GRPJOB(&GRPJOB)
+                         RTVUSRPRF  GRPPRF(&GROUP)
+                         RETURN
+                         ENDPGM
+            """);
+        Assert.DoesNotContain(machine.Save(brc002), d => d.Severity is Severity.Error or Severity.Unsupported);
+        Assert.True(machine.Compile(brc002).Ok);
+        var caller = new Member("QGPL", "QCLLESRC", "SHOWIDS", "CLLE", """
+            PGM
+              DCL VAR(&TERMID) TYPE(*CHAR) LEN(10)
+              DCL VAR(&USER) TYPE(*CHAR) LEN(10)
+              DCL VAR(&GROUP) TYPE(*CHAR) LEN(10)
+              DCL VAR(&SYSTEM) TYPE(*CHAR) LEN(10)
+              DCL VAR(&GRPJOB) TYPE(*CHAR) LEN(10)
+              DCL VAR(&PGM) TYPE(*CHAR) LEN(10)
+              DCL VAR(&LIB) TYPE(*CHAR) LEN(10)
+              DCL VAR(&TEXT) TYPE(*CHAR) LEN(50)
+              CALL PGM(BRC002) PARM(&TERMID &USER &GROUP &SYSTEM &GRPJOB)
+              SNDPGMMSG MSG(&TERMID *TCAT '/' *CAT &USER *TCAT '/' *CAT &GROUP *TCAT '/' *CAT &SYSTEM *TCAT '/' *CAT &GRPJOB)
+              RTVUSRPRF USRPRF(ANA) INLPGM(&PGM) INLPGMLIB(&LIB) TEXT(&TEXT)
+              SNDPGMMSG MSG(&LIB *TCAT '/' *CAT &PGM *TCAT ' ' *CAT &TEXT)
+            ENDPGM
+            """);
+        Assert.DoesNotContain(machine.Save(caller), d => d.Severity is Severity.Error or Severity.Unsupported);
+        Assert.True(machine.Compile(caller).Ok);
+        var job = new BatchJob("ANA", CancellationToken.None, new JobState("DSP01"));
+        var result = machine.Run("CALL SHOWIDS", job);
+        Assert.True(result.Ok, result.Message);
+        Assert.Equal(["DSP01/ANA/BUYERS/SIMI/*NONE", "QGPL/MENU Ana Lima"], job.State.Messages.Select(m => m.TrimEnd()));
+
+        // A user that isn't there is CPF2204.
+        var missing = new Member("QGPL", "QCLLESRC", "NOUSER", "CLLE", "PGM\n  DCL VAR(&G) TYPE(*CHAR) LEN(10)\n  RTVUSRPRF USRPRF(NOBODY) GRPPRF(&G)\nENDPGM\n");
+        machine.Save(missing);
+        Assert.True(machine.Compile(missing).Ok);
+        var failed = machine.Run("CALL NOUSER", new BatchJob("ANA", CancellationToken.None));
+        Assert.False(failed.Ok);
+        Assert.Contains("NOBODY not found", failed.Message);
+    }
+
+    [Fact]
+    public void ACommandMadeWithCrtcmdRunsByItsNameAndOvrmsgfPutsAnotherMessageFileInPlace()
+    {
+        using var machine = Machine.Open();
+        var job = new BatchJob("PRTUSER", CancellationToken.None);
+        Assert.True(machine.Run("CRTMSGF MSGF(QGPL/FSMSGF)", job).Ok);
+        Assert.True(machine.Run("ADDMSGD MSGID(USR0001) MSGF(QGPL/FSMSGF) MSG('From the override, &1.')", job).Ok);
+        // As BWIPROD has them: BRC100 overrides a file and a message file, calls the program, and drops the overrides.
+        Call(machine, "BRR100", "PGM\n  SNDPGMMSG MSGID(USR0001) MSGF(QUSERMSG) MSGDTA('BRR100')\nENDPGM\n");
+        var brc100 = new Member("QGPL", "QCLLESRC", "BRC100", "CLLE", """
+                         PGM
+                         OVRDBF     FILE(BRR100) TOFILE(BRR100)  SHARE(*YES)
+                         OVRMSGF    MSGF(QUSERMSG) TOMSGF(FSMSGF)
+                         CALL       PGM(BRR100)
+                         DLTOVR     FILE(*ALL)
+                         ENDPGM
+            """);
+        machine.Save(brc100);
+        Assert.True(machine.Compile(brc100).Ok);
+        var gobcacl = new Member("QGPL", "QCLSRC", "GOBCACL", "CLLE", "     PGM\n     CALL PGM(BRC100)\n     ENDPGM\n");
+        machine.Save(gobcacl);
+        Assert.True(machine.Compile(gobcacl).Ok);
+        // GOBCA: a command with no parameters whose program is GOBCACL.
+        machine.Save(new Member("QGPL", "QCMDSRC", "GOBCA", "CMD", "             CMD        PROMPT('Breeze')\n"));
+        var made = machine.Run("CRTCMD CMD(QGPL/GOBCA) PGM(QGPL/GOBCACL) SRCFILE(QGPL/QCMDSRC)", job);
+        Assert.True(made.Ok, made.Message);
+
+        var run = new BatchJob("PRTUSER", CancellationToken.None);
+        var result = machine.Run("GOBCA", run);
+        Assert.True(result.Ok, result.Message);
+        Assert.Contains("From the override, BRR100.", run.State.Messages);
+        // DLTOVR FILE(*ALL) took the message file's override away too.
+        Assert.Empty(run.State.MessageFileOverrides);
+    }
+
+    [Fact]
     public void GotoGoesBackForwardAndIntoAGroup()
     {
         using var machine = Machine.Open();

@@ -47,6 +47,9 @@ internal sealed class JobState(string name = "QPADEV0001", bool wide = false)
     /// <summary>OVRDBF: the file a program's open of a database file gets, by the name it opens.</summary>
     internal Dictionary<string, DatabaseOverride> DatabaseOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>OVRMSGF: a message file's name, and the message file (LIB/NAME, or NAME) used in its place.</summary>
+    internal Dictionary<string, string> MessageFileOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>OPNQRYF: the job's open queries, by their open id (the first file's name, or OPNID).</summary>
     internal Dictionary<string, DatabaseFile> QueryFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
 
