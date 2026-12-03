@@ -29,6 +29,9 @@ internal sealed record DatabaseFile(string Library, string Name, string Format, 
 /// </summary>
 public sealed record CommandResult(bool Ok, string Message, bool Known = true, string? MessageId = null);
 
+/// <summary>Where a member's object goes, and (null: as its type has it) what it is: *MODULE, *PGM.</summary>
+public sealed record BuildTarget(string Library, string? ObjectType);
+
 public sealed partial class Machine : IDisposable
 {
     private readonly ConcurrentDictionary<(string Library, string Name), (long Version, RpgProgram Program)> _programs = new();
@@ -169,6 +172,57 @@ public sealed partial class Machine : IDisposable
         (path, from) => ReadStream(path, from ?? directory ?? "/"),
         directory);
 
+    /// <summary>
+    /// Includes as <see cref="Includes"/> has them, noting what each /COPY and /INCLUDE brought in (by what named it),
+    /// and the members it was, for the object compiled from the source to keep.
+    /// </summary>
+    internal (RpgIncludes Includes, Dictionary<string, string> Copies, HashSet<(string Library, string File, string Name)> Members) RecordingIncludes(
+        string? first, string? directory = null)
+    {
+        var copies = new Dictionary<string, string>(StringComparer.Ordinal);
+        var members = new HashSet<(string, string, string)>();
+        var includes = new RpgIncludes(
+            (library, file, name) =>
+            {
+                if (Store.FindMember(library, file, name, first) is not { } member) return null;
+                copies[CopyKey(library, file, name)] = member.Source;
+                members.Add((member.Library, member.File, member.Name));
+                return member.Source;
+            },
+            (path, from) =>
+            {
+                var found = ReadStream(path, from ?? directory ?? "/");
+                if (found is { } hit) copies[StreamKey(path, from)] = $"{hit.Path}\n{hit.Text}";
+                return found;
+            },
+            directory);
+        return (includes, copies, members);
+    }
+
+    /// <summary>
+    /// What an object's /COPY and /INCLUDE bring in: what they brought in when it was compiled, as it kept it, or
+    /// (for one compiled before Sim i kept that, or something it didn't keep) the members and stream files as they are now.
+    /// </summary>
+    private RpgIncludes CompiledIncludes(StoredObject o)
+    {
+        var live = Includes(o.Library, o.StreamFile is { } stream ? FolderOf(stream) : null);
+        var copies = Store.Copies(o.Library, o.Name, o.Type);
+        if (copies.Count == 0) return live;
+        return new RpgIncludes(
+            (library, file, name) => copies.TryGetValue(CopyKey(library, file, name), out var text) ? text : live.Member(library, file, name),
+            (path, from) => copies.TryGetValue(StreamKey(path, from), out var kept) && kept.IndexOf('\n') is var at and >= 0
+                ? (kept[(at + 1)..], kept[..at])
+                : live.Stream!(path, from),
+            live.Directory);
+    }
+
+    /// <summary>How a kept copy is known: the library, file and member the /COPY named, as it named them.</summary>
+    internal static string CopyKey(string? library, string? file, string name) =>
+        $"{library?.ToUpperInvariant()}/{file?.ToUpperInvariant()}/{name.ToUpperInvariant()}";
+
+    /// <summary>How a kept stream file is known: the folder it was looked for from, and the path the /INCLUDE named.</summary>
+    private static string StreamKey(string path, string? from) => $"{from}|{path}";
+
     /// <summary>A stream file's text and absolute path, or a /QSYS.LIB member's; null when there's none (or the path leads out of the IFS).</summary>
     internal (string Text, string Path)? ReadStream(string path, string current)
     {
@@ -216,9 +270,9 @@ public sealed partial class Machine : IDisposable
     /// An RPG member, checked as CRTBNDRPG or CRTSQLRPGI would: its syntax, then its names, types and
     /// calls, with the files and tables it names as they are now.
     /// </summary>
-    private RpgProgram CheckedRpg(string type, string source, string? library, string? directory = null)
+    private RpgProgram CheckedRpg(string type, string source, string? library, string? directory = null, RpgIncludes? includes = null)
     {
-        var program = RpgParser.Parse(source, Store.PrepareProblem, Includes(library, directory));
+        var program = RpgParser.Parse(source, Store.PrepareProblem, includes ?? Includes(library, directory));
         var context = new Rpg.RpgContext(
             (name, printer) => LoadFile(name, null, printer, library)
                 ?? (Store.FindMemberOfType(name, [printer ? "PRTF" : "DSPF"], library) is { } member ? DisplayFile.Parse(member.Name, member.Source, printer, References(member.Library)) : null),
@@ -236,9 +290,9 @@ public sealed partial class Machine : IDisposable
     /// and that no service program exports (through its binding directories, or any service program,
     /// as calls find them). On an IBM i the program isn't created (CPF5D04).
     /// </summary>
-    private CommandResult? Unresolved(RpgProgram program, string name, string library)
+    private CommandResult? Unresolved(RpgProgram program, string name, string library, IReadOnlyList<StoredObject>? bound = null)
     {
-        var missing = program.BoundCalls.Where(procedure => !ServicePrograms(program.BindingDirectories, library)
+        var missing = program.BoundCalls.Where(procedure => !(bound ?? []).Where(o => o.Kind is "RPGLE" or "SQLRPGLE").Concat(ServicePrograms(program.BindingDirectories, library))
             .Any(o => Parsed(o) is var service && service.Procedures.TryGetValue(procedure, out var p) && (p.Exported || service.NoMain))).ToList();
         if (missing.Count == 0) return null;
         return new CommandResult(false,
@@ -309,11 +363,15 @@ public sealed partial class Machine : IDisposable
             case "RPGLE" or "SQLRPGLE":
             {
                 // A module of procedures (NOMAIN) is made a service program unless something else is asked for.
-                var program = CheckedRpg(member.Type, member.Source, member.Library, member.Path is null ? null : FolderOf(member.Path));
+                var directory = member.Path is null ? null : FolderOf(member.Path);
+                // What its /COPY members are now is compiled in: the object keeps them.
+                var (includes, copies, _) = RecordingIncludes(member.Library, directory);
+                var program = CheckedRpg(member.Type, member.Source, member.Library, directory, includes);
                 var noMain = program.NoMain;
                 var type = objectType ?? (noMain ? "*SRVPGM" : "*PGM");
                 if (type == "*PGM" && noMain) return new CommandResult(false, $"Program {name} not created: {member} has CTL-OPT NOMAIN, so it's a module.", MessageId: "RNS9310");
                 if (type == "*PGM" && Unresolved(program, name, library) is { } unbound) return unbound;
+                Store.SaveCopies(library, name, type, copies);
                 Store.SaveObject(library, name, type, $"{member.Type} {attributes}".Trim(), member.Source);
                 var what = type switch { "*MODULE" => "Module", "*SRVPGM" => "Service program", _ => "Program" };
                 return new CommandResult(true, $"{what} {name} created in library {library}.{caveat}");
@@ -327,8 +385,9 @@ public sealed partial class Machine : IDisposable
                 Store.SaveObject(library, name, "*FILE", ("PRTF " + attributes).Trim(), member.Source);
                 return new CommandResult(true, $"File {name} created in library {library}.{caveat}");
             case "CLLE":
-                Store.SaveObject(library, name, "*PGM", $"CLLE {attributes}".Trim(), member.Source);
-                return new CommandResult(true, $"Program {name} created in library {library}.{caveat}");
+                // CRTCLMOD makes a module, which CRTPGM binds into a program.
+                Store.SaveObject(library, name, objectType == "*MODULE" ? "*MODULE" : "*PGM", $"CLLE {attributes}".Trim(), member.Source);
+                return new CommandResult(true, $"{(objectType == "*MODULE" ? "Module" : "Program")} {name} created in library {library}.{caveat}");
             case "CMD":
                 if (attributes.Length == 0) return new CommandResult(true, $"Command {name} not created: CRTCMD makes it, naming its program.");
                 Store.SaveObject(library, name, "*CMD", attributes, member.Source);
@@ -339,8 +398,8 @@ public sealed partial class Machine : IDisposable
                 return BuildMessageFile(member, library, name, user);
             case "SQL":
             {
-                // Its unqualified names are in the member's library, as a build's RUNSQLSTM with DFTRDBCOL has them.
-                var (ran, failures) = RunScript(member.Source, user, member.Library);
+                // Its unqualified names are in the library it's built in (the member's, unless a build says), as a build's RUNSQLSTM with DFTRDBCOL has them.
+                var (ran, failures) = RunScript(member.Source, user, library);
                 return new CommandResult(failures.Count == 0,
                     failures.Count == 0 ? $"{ran} SQL statement{(ran == 1 ? "" : "s")} run from {member}." : $"{failures.Count} of {ran + failures.Count} SQL statements failed. First: {failures[0]}");
             }
@@ -430,7 +489,7 @@ public sealed partial class Machine : IDisposable
     {
         var cached = _programs.GetValueOrDefault((o.Library, o.Name + o.Type));
         if (cached.Version == o.Version) return cached.Program;
-        var program = RpgParser.Parse(o.Source, null, Includes(o.Library, o.StreamFile is { } stream ? FolderOf(stream) : null));
+        var program = RpgParser.Parse(o.Source, null, CompiledIncludes(o));
         _programs[(o.Library, o.Name + o.Type)] = (o.Version, program);
         return program;
     }
@@ -495,9 +554,9 @@ public sealed partial class Machine : IDisposable
             {
                 var cached = _clPrograms.GetValueOrDefault((o.Library, o.Name));
                 if (cached.Version != o.Version) _clPrograms[(o.Library, o.Name)] = cached = (o.Version, Cl.ClProgram.Parse(o.Source));
-                cached.Program.Call(o.Name, arguments, this, host, depth, o.Library);
+                cached.Program.Call(o.Name, arguments, this, host, depth, o.Library, BoundModules(o));
             }
-            else new Interpreter(Parsed(o), name, this, host, depth, o.Library).Run(arguments);
+            else new Interpreter(Parsed(o), name, this, host, depth, o.Library) { BoundModules = BoundModules(o) }.Run(arguments);
             failure = null;
         }
         catch (RpgHalt halt)
@@ -524,9 +583,10 @@ public sealed partial class Machine : IDisposable
     /// The service program, activated in the job, that exports the procedure: one in the binding
     /// directories named, then any service program at all. Null when none does.
     /// </summary>
-    internal Interpreter? FindExport(string procedure, IReadOnlyList<string> bindingDirectories, IJobHost host, string library)
+    internal Interpreter? FindExport(string procedure, IReadOnlyList<string> bindingDirectories, IJobHost host, string library, IReadOnlyList<StoredObject>? bound = null)
     {
-        foreach (var service in ServicePrograms(bindingDirectories, library.Length > 0 ? library : DefaultLibrary(host.User)))
+        // The modules the program was bound from come first, then its binding directories', then any service program.
+        foreach (var service in (bound ?? []).Concat(ServicePrograms(bindingDirectories, library.Length > 0 ? library : DefaultLibrary(host.User))))
         {
             var activated = Activate(service, host);
             if (activated.Exports(procedure.ToUpperInvariant())) return activated;
@@ -534,7 +594,11 @@ public sealed partial class Machine : IDisposable
         return null;
     }
 
-    /// <summary>The service programs a call looks in: those of the binding directories, then every other one.</summary>
+    /// <summary>
+    /// The service programs (and modules) a call looks in: the entries of the binding directories, service programs and
+    /// modules (which an IBM i binds by copy), then every other service program; each followed by the other modules it
+    /// was bound from. Only RPG ones: a CL module has no procedures to export to RPG here.
+    /// </summary>
     private List<StoredObject> ServicePrograms(IReadOnlyList<string> bindingDirectories, string first)
     {
         var candidates = new List<StoredObject>();
@@ -545,21 +609,33 @@ public sealed partial class Machine : IDisposable
             foreach (var entry in bnddir.Source.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
                 var parts = entry.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts is not [var qualified, "*SRVPGM", ..]) continue;
+                if (parts is not [var qualified, var type, ..] || type is not ("*SRVPGM" or "*MODULE")) continue;
                 var (el, en) = Qualified(qualified);
-                if (Store.FindObject(el, en, "*SRVPGM", first) is { } service) candidates.Add(service);
+                if (Store.FindObject(el is "*LIBL" ? null : el, en, type, first) is { } service) candidates.Add(service);
             }
         }
         candidates.AddRange(Store.Objects("*SRVPGM"));
-        return [.. candidates.DistinctBy(o => (o.Library, o.Name))];
+        return [.. candidates.SelectMany(o => (IEnumerable<StoredObject>)[o, .. BoundModules(o)])
+            .Where(o => o.Kind is "RPGLE" or "SQLRPGLE").DistinctBy(o => (o.Library, o.Name, o.Type))];
     }
+
+    [GeneratedRegex(@"\bMODULES\(([^)]*)\)")]
+    private static partial Regex ModulesKeyword();
+
+    /// <summary>The other modules a program or service program was bound from (CRTPGM or CRTSRVPGM with more than one), as they are now.</summary>
+    internal IReadOnlyList<StoredObject> BoundModules(StoredObject o) =>
+        ModulesKeyword().Match(o.Attribute) is { Success: true } m
+            ? [.. m.Groups[1].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Qualified)
+                .Select(q => Store.FindObject(q.Library, q.Name, "*MODULE", o.Library)).OfType<StoredObject>()]
+            : [];
 
     /// <summary>A service program's activation in the job: its globals made once, and kept while the job lasts and the program doesn't change.</summary>
     private Interpreter Activate(StoredObject service, IJobHost host)
     {
-        var key = (service.Library, service.Name);
+        // A module and a service program can have one name: the type is part of the key.
+        var key = (service.Library, service.Type == "*SRVPGM" ? service.Name : $"{service.Name} {service.Type}");
         if (host.State.ServicePrograms.TryGetValue(key, out var known) && known.Version == service.Version) return known.Program;
-        var interpreter = new Interpreter(Parsed(service), service.Name, this, host, 0, service.Library);
+        var interpreter = new Interpreter(Parsed(service), service.Name, this, host, 0, service.Library) { BoundModules = BoundModules(service) };
         host.State.ServicePrograms[key] = (service.Version, interpreter);
         try
         {
@@ -618,10 +694,10 @@ public sealed partial class Machine : IDisposable
                     return new CommandResult(false, e.Message, MessageId: e.MessageId ?? "CPF9999");
                 }
             }
-            case "CRTBNDRPG" or "CRTSQLRPGI" or "CRTDSPF" or "CRTRPGMOD" or "CRTPRTF" or "CRTBNDCL" or "CRTCLPGM" or "CRTPF" or "CRTLF":
+            case "CRTBNDRPG" or "CRTSQLRPGI" or "CRTDSPF" or "CRTRPGMOD" or "CRTPRTF" or "CRTBNDCL" or "CRTCLPGM" or "CRTCLMOD" or "CRTPF" or "CRTLF":
             {
-                var keyword = command.Name switch { "CRTBNDRPG" or "CRTBNDCL" or "CRTCLPGM" => "PGM", "CRTSQLRPGI" => "OBJ", "CRTRPGMOD" => "MODULE", _ => "FILE" };
-                var kind = command.Name switch { "CRTDSPF" => "DSPF", "CRTPRTF" => "PRTF", "CRTPF" => "PF", "CRTLF" => "LF", "CRTBNDCL" or "CRTCLPGM" => "CLLE", _ => "RPG" };
+                var keyword = command.Name switch { "CRTBNDRPG" or "CRTBNDCL" or "CRTCLPGM" => "PGM", "CRTSQLRPGI" => "OBJ", "CRTRPGMOD" or "CRTCLMOD" => "MODULE", _ => "FILE" };
+                var kind = command.Name switch { "CRTDSPF" => "DSPF", "CRTPRTF" => "PRTF", "CRTPF" => "PF", "CRTLF" => "LF", "CRTBNDCL" or "CRTCLPGM" or "CRTCLMOD" => "CLLE", _ => "RPG" };
                 if (command.Value(keyword, 0) is not { } target) return new CommandResult(false, $"Parameter {keyword} required.", MessageId: "CPD0072");
                 var (library, name) = Qualified(target);
                 var defaultFile = kind switch { "DSPF" or "PRTF" or "PF" or "LF" => "QDDSSRC", "CLLE" => "QCLLESRC", _ => "QRPGLESRC" };
@@ -646,7 +722,7 @@ public sealed partial class Machine : IDisposable
                 if (!fits) return new CommandResult(false, $"Member {member} has source type {member.Type}, which {command.Name} doesn't compile.", MessageId: failed);
                 var objectType = command.Name switch
                 {
-                    "CRTRPGMOD" => "*MODULE",
+                    "CRTRPGMOD" or "CRTCLMOD" => "*MODULE",
                     "CRTSQLRPGI" => command.Value("OBJTYPE", 3)?.ToUpperInvariant() is { } t && t is "*MODULE" or "*SRVPGM" ? t : "*PGM",
                     _ => kind == "RPG" ? "*PGM" : null,
                 };
@@ -711,6 +787,8 @@ public sealed partial class Machine : IDisposable
                 return RunIfs(command, host);
             case "CRTUSRPRF" or "CHGUSRPRF" or "DLTUSRPRF" or "DSPUSRPRF":
                 return RunUserProfile(command);
+            case "BLDLIB":
+                return RunBuildLibrary(command, host);
             case "CRTLIB":
             {
                 if (command.Value("LIB", 0)?.ToUpperInvariant() is not { } library) return new CommandResult(false, "Parameter LIB required.");
@@ -1228,18 +1306,28 @@ public sealed partial class Machine : IDisposable
                 var keyword = command.Name == "CRTSRVPGM" ? "SRVPGM" : "PGM";
                 if (Target(keyword, 0) is not var (library, name)) return Fail($"Parameter {keyword} required.", "CPD0072");
                 if (!Store.HasLibrary(library)) return Fail($"Library {library} not found.", "CPF9810");
-                var modules = ClCommand.Values(command.Value("MODULE", 1) ?? name).Select(v => Qualified(v.Text)).ToList();
-                var found = modules.Select(m => Store.FindObject(m.Library, m.Name == "*SRVPGM" || m.Name == "*PGM" ? name : m.Name, "*MODULE", library)).ToList();
-                if (found.FirstOrDefault(m => m is null) is null && found.Count > 0 && found.All(m => m is not null))
-                {
-                    if (found.Count > 1) return Fail($"{command.Name} with more than one module isn't supported.", "CPF5D04");
-                    var module = found[0]!;
-                    if (command.Name == "CRTPGM" && module.Kind is "RPGLE" or "SQLRPGLE"
-                        && Unresolved(CheckedRpg(module.Kind, module.Source, module.Library, module.StreamFile is { } stream ? FolderOf(stream) : null), name, library) is { } unbound) return unbound;
-                    Store.SaveObject(library, name, command.Name == "CRTSRVPGM" ? "*SRVPGM" : "*PGM", module.Attribute, module.Source);
-                    return new CommandResult(true, $"{(command.Name == "CRTSRVPGM" ? "Service program" : "Program")} {name} created in library {library}.");
-                }
-                return Fail($"Module {modules[0].Name} not found.", "CPF5D04");
+                var modules = ClCommand.Values(command.Value("MODULE", 1) ?? name).Select(v => Qualified(v.Text.ToUpperInvariant()))
+                    .Select(m => (Library: m.Library is "*LIBL" or "*CURLIB" ? null : m.Library, m.Name)).ToList();
+                var found = modules.Select(m => Store.FindObject(m.Library, m.Name is "*SRVPGM" or "*PGM" ? name : m.Name, "*MODULE", library)).ToList();
+                if (found.IndexOf(null) is >= 0 and var missingAt) return Fail($"Module {modules[missingAt].Name} not found.", "CPF5D04");
+                if (found.Count == 0) return Fail("Parameter MODULE required.", "CPD0072");
+                var bound = found.OfType<StoredObject>().ToList();
+                // The entry module: ENTMOD's, or (*FIRST) the first with a mainline; a service program's first.
+                var entryName = command.Name == "CRTPGM" && command.Value("ENTMOD", -1)?.ToUpperInvariant() is { } entmod && !entmod.StartsWith('*') ? Qualified(entmod).Name : null;
+                var module = entryName is not null ? bound.FirstOrDefault(m => m.Name == entryName)
+                    : command.Name == "CRTPGM" ? bound.FirstOrDefault(m => m.Kind == "CLLE" || !Parsed(m).NoMain)
+                    : bound[0];
+                if (module is null) return Fail(entryName is not null ? $"Module {entryName}, ENTMOD, isn't one of MODULE's." : $"Program {name} not created: none of its modules has a mainline.", "CPF5D04");
+                var others = bound.Where(m => m != module).ToList();
+                if (command.Name == "CRTPGM" && module.Kind is "RPGLE" or "SQLRPGLE"
+                    && Unresolved(CheckedRpg(module.Kind, module.Source, module.Library, module.StreamFile is { } stream ? FolderOf(stream) : null, CompiledIncludes(module)), name, library, others) is { } unbound)
+                    return unbound;
+                // The program has what the entry module was compiled with, and the other modules by name, for its calls to them.
+                var made = command.Name == "CRTSRVPGM" ? "*SRVPGM" : "*PGM";
+                var attribute = others.Count == 0 ? module.Attribute : $"{module.Attribute} MODULES({string.Join(' ', others.Select(m => $"{m.Library}/{m.Name}"))})".Trim();
+                Store.SaveCopies(library, name, made, Store.Copies(module.Library, module.Name, module.Type));
+                Store.SaveObject(library, name, made, attribute, module.Source);
+                return new CommandResult(true, $"{(command.Name == "CRTSRVPGM" ? "Service program" : "Program")} {name} created in library {library}{(others.Count > 0 ? $" from {bound.Count} modules" : "")}.");
             }
             case "CRTBNDDIR":
             {
@@ -1425,11 +1513,14 @@ public sealed partial class Machine : IDisposable
     /// checks them; SQL members still run), in the order they depend on each other: copy members
     /// first, so the programs that include them find them; then tables (scripts that create before
     /// scripts that fill), so the check of a program's SQL finds them; then display and printer
-    /// files, service programs, programs and CL.
+    /// files, service programs, programs and CL. <paramref name="target"/> says where a member's object goes and what it
+    /// is, when not in the member's library as its type has it (as ARCAD says: BWIPROD/QRPGLESRC(X) a module in BWIPROD);
+    /// modules are made before the programs and service programs bound from them.
     /// </summary>
-    public List<BuiltMember> Build(IEnumerable<Member> members, bool create = true, Action<BuiltMember>? progress = null)
+    public List<BuiltMember> Build(IEnumerable<Member> members, bool create = true, Action<BuiltMember>? progress = null,
+        Func<Member, BuildTarget?>? target = null)
     {
-        int Order(Member m) => m.Type switch
+        int Order(Member m) => target?.Invoke(m)?.ObjectType == "*MODULE" && m.Type is "RPGLE" or "SQLRPGLE" or "CLLE" ? 6 : m.Type switch
         {
             "RPGLEINC" => 0,
             "SQL" => Creates(m.Source) ? 1 : 2,
@@ -1502,7 +1593,8 @@ public sealed partial class Machine : IDisposable
             // Checking still runs SQL members and makes database files, so the programs after them find their tables.
             var result = member.Type == "SQL" && OnlyDrops(member.Source) ? new CommandResult(true, "not run: it only drops (RUNSQLSTM runs it).")
                 : member.Type is "TXT" or "RPGLEINC" ? new CommandResult(true, "saved.")
-                : create || member.Type is "SQL" or "PF" or "LF" or "MSGF" ? Compile(member) : new CommandResult(true, "checked.");
+                : create || member.Type is "SQL" or "PF" or "LF" or "MSGF" ? Compile(member, target?.Invoke(member)?.Library, null, "QUSER", target?.Invoke(member)?.ObjectType)
+                : new CommandResult(true, "checked.");
             // A compile that failed for want of something outside the member (a service program, a
             // library) is kept with what checking found, so the member shows as in error.
             if (!result.Ok && !diagnostics.Any(d => d.Severity == Severity.Error))
@@ -1539,16 +1631,23 @@ public sealed partial class Machine : IDisposable
         }
     }
 
-    public int Import(string directory, Action<string> log, bool create = true)
+    /// <summary>A file in the source folder: the member it is (its library not made yet), or why it isn't one.</summary>
+    internal sealed record SourceFile(string RelativePath, string Library, Member? Member, string? Problem);
+
+    /// <summary>
+    /// The source files under a folder, in path order: each folder directly under it is a library, a folder in that the
+    /// source file, and a file directly in the library's folder is in its type's default source file. Files of a type
+    /// Sim i doesn't read, and folders a tool keeps for itself (.vscode), aren't there.
+    /// </summary>
+    internal IEnumerable<SourceFile> SourceFolder(string root)
     {
-        var root = Path.GetFullPath(directory);
-        var changed = new List<Member>();
-        var unsupported = 0;
+        root = Path.GetFullPath(root);
         foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
         {
             if (TypeForExtension(Path.GetExtension(path)) is not { } type) continue;
+            var relative = Path.GetRelativePath(root, path);
             // Folders a tool keeps for itself (.ibmi, .vscode ...) aren't libraries.
-            if (Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar).Any(p => p.StartsWith('.'))) continue;
+            if (relative.Split(Path.DirectorySeparatorChar).Any(p => p.StartsWith('.'))) continue;
             var name = NameFromPath(Path.GetFileNameWithoutExtension(path));
             var folders = Path.GetRelativePath(root, Path.GetDirectoryName(path)!).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
                 .Where(f => f != ".").Select(NameFromPath).ToList();
@@ -1559,17 +1658,34 @@ public sealed partial class Machine : IDisposable
             // RPG in a copy source file (QCPYSRC and the like) is a copy member, not a program.
             if (type is "RPGLE" or "SQLRPGLE" && file.Contains("CPY")) type = "RPGLEINC";
             var bad = !Store.IsLibraryName(library) ? library : !IsName(file) ? file : !IsName(name) ? name : null;
-            if (bad is not null)
+            yield return bad is not null
+                ? new SourceFile(relative, library, null, $"{bad} isn't a name of up to 10 letters and digits")
+                : new SourceFile(relative, library, new Member(library, file, name, type, System.IO.File.ReadAllText(path).Replace("\r\n", "\n").Replace('\0', ' ')), null);
+        }
+    }
+
+    /// <summary>
+    /// Whether a member is in Sim i as it is, and what it makes is made from it as it is (a script, a copy member: it's
+    /// enough that it's there). A member saved when its compile failed, or a file kept when its table was, isn't.
+    /// </summary>
+    private bool UpToDate(Member member, string? library = null) =>
+        Store.FindMember(member.Library, member.File, member.Name) == member
+        && (member.Type is "SQL" or "RPGLEINC" or "CMD" or "TXT"
+            || new[] { "*PGM", "*SRVPGM", "*FILE", "*MODULE" }.Any(t => Store.FindObject(library ?? member.Library, member.Name, t)?.Source == member.Source));
+
+    public int Import(string directory, Action<string> log, bool create = true)
+    {
+        var changed = new List<Member>();
+        var unsupported = 0;
+        foreach (var source in SourceFolder(directory))
+        {
+            if (source.Member is not { } member)
             {
-                log($"source: {Path.GetRelativePath(root, path)} skipped: {bad} isn't a name of up to 10 letters and digits");
+                log($"source: {source.RelativePath} skipped: {source.Problem}");
                 continue;
             }
-            if (Store.CreateLibrary(library)) log($"source: library {library} created");
-            var member = new Member(library, file, name, type, System.IO.File.ReadAllText(path).Replace("\r\n", "\n").Replace('\0', ' '));
-            var existing = Store.FindMember(member.Library, member.File, member.Name);
-            var made = type is "SQL" or "RPGLEINC" or "CMD" or "TXT"
-                || new[] { "*PGM", "*SRVPGM", "*FILE" }.Any(t => Store.FindObject(member.Library, name, t) is not null);
-            if (existing == member && made) continue;
+            if (Store.CreateLibrary(member.Library)) log($"source: library {member.Library} created");
+            if (UpToDate(member)) continue;
             changed.Add(member);
         }
         foreach (var built in Build(changed, create, Report)) { }

@@ -14,7 +14,7 @@ You need Docker with the compose plugin, VS Code (or any editor that speaks the 
 
 ### Lay out the source
 
-Sim i reads a folder at start-up. Each folder directly in it is a library, and a folder inside that is a source file. Each file in there is a member, named after the file:
+Sim i builds from a folder when you run `BLDLIB`. Each folder directly in it is a library, and a folder inside that is a source file. Each file in there is a member, named after the file:
 
 ```
 source/
@@ -56,23 +56,34 @@ At start-up Sim i does this, in order:
 
 1. Opens the database and lists its libraries.
 2. Puts the users from `.env` in the user table (`PRTUSER` / `Secret12`, as set above, is the one to sign on with).
-3. Reads the source folder. A library folder that isn't a library yet makes one. Each member that is new or has changed since the last start is saved, checked and created: copy members first, then SQL scripts, then display and printer files, then RPG programs, then CL programs. A member that hasn't changed and is already made is skipped, so a restart is quick.
-4. Starts the servers: 5250 on 2323, the host servers on IBM's ports, the web editor on 8080 and the debug server on 4711.
+3. Starts the servers: 5250 on 2323, the host servers on IBM's ports, the web editor on 8080 and the debug server on 4711.
 
-The tail of the log looks like this:
+It doesn't read the source folder: what's built is in the database, so a start takes seconds however much source there is.
+
+### Build it
+
+Sign on at a 5250 command line and run `BLDLIB`. A library folder that isn't a library yet makes one. Each member that is new or has changed since it was last built is saved, checked and created: copy members first, then SQL scripts, then display and printer files, then RPG programs, then CL programs. A member that hasn't changed and is already made is skipped, so running it again is quick. A program keeps the copy members it was compiled with, as on an IBM i, and a copy member that changed has every program that copies it compiled again. A new library's `initial.json` runs after its members are built.
 
 ```
-source: library DEMOLIB created
-source: DEMOLIB/QSQLSRC(TABLES) SQL: 2 SQL statements run from DEMOLIB/QSQLSRC(TABLES).
-source: DEMOLIB/QDDSSRC(CUSTLISTD) DSPF: File CUSTLISTD created in library DEMOLIB.
-source: DEMOLIB/QRPGLESRC(BADCALC) RPGLE: DEMOLIB/QRPGLESRC(BADCALC) not compiled: 1 error in the source: see the member's diagnostics.
-source:   line 6: error: TOTAL isn't defined
-source: DEMOLIB/QRPGLESRC(COLORS) RPGLE: Program COLORS created in library DEMOLIB. 1 line can't be run: see the member's diagnostics.
-source:   line 6: not supported: commitment control isn't supported (COMMIT)
-source: DEMOLIB/QRPGLESRC(HELLO) RPGLE: Program HELLO created in library DEMOLIB.
-source: DEMOLIB/QRPGLESRC(INVOICE) RPGLE: Program INVOICE created in library DEMOLIB.
-Sim i listening on 0.0.0.0 port 2323 and TLS port 992; Ctrl+C to stop
-Sim i web source editor listening on port 8080: http://localhost:8080/
+BLDLIB LIB(*ALL)                  /* or LIB(DEMOLIB), or a list of libraries */
+       SRCFILE(*ALL)              /* or one source file */
+       SRCMBR(*ALL)               /* or a member, or a generic name: INV* */
+       OPTION(*CHANGED)           /* *ALL builds every member again */
+       INIT(*NEW)                 /* initial.json: *NEW (not run yet), *YES (again), *NO */
+       TABLES(*KEEP)              /* *RECREATE drops a changed file's table and makes it again, empty */
+```
+
+With `TABLES(*KEEP)`, a physical file or SQL script whose table is already there is kept as it is, and listed as a warning. `TABLES(*RECREATE)` drops it and makes it again, empty, with the logical files, views and indexes over it. What it did is in three spooled files: `QPBLDOK` (built without problems), `QPBLDWRN` (built with warnings, or a table kept) and `QPBLDERR` (not built). The log says it too:
+
+```
+bldlib: library DEMOLIB created
+bldlib: DEMOLIB/QSQLSRC(TABLES) SQL: 2 SQL statements run from DEMOLIB/QSQLSRC(TABLES).
+bldlib: DEMOLIB/QDDSSRC(CUSTLISTD) DSPF: File CUSTLISTD created in library DEMOLIB.
+bldlib: DEMOLIB/QRPGLESRC(BADCALC) RPGLE: DEMOLIB/QRPGLESRC(BADCALC) not compiled: 1 error in the source: see the member's diagnostics.
+bldlib: DEMOLIB/QRPGLESRC(COLORS) RPGLE: Program COLORS created in library DEMOLIB. 1 line can't be run: see the member's diagnostics.
+bldlib: DEMOLIB/QRPGLESRC(HELLO) RPGLE: Program HELLO created in library DEMOLIB.
+bldlib: DEMOLIB/QRPGLESRC(INVOICE) RPGLE: Program INVOICE created in library DEMOLIB.
+bldlib: 4 built, 1 with warnings, 1 not built. Spooled files QPBLDOK (12), QPBLDWRN (13) and QPBLDERR (14) list it.
 Sim i debug server (Debug Adapter Protocol, for VS Code) listening on port 4711
 ```
 

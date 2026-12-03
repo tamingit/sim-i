@@ -128,7 +128,7 @@ public class InitializationTests
 
         Assert.Equal(1, machine.Initialize(source, "QSECOFR", log.Add));
         Assert.False(machine.Store.IsInitialized("INITLIB"));
-        Assert.Contains(log, line => line.Contains("INITLIB not finished: CALL INITLIB/NOSUCH failed") && line.Contains("tried again at the next start"));
+        Assert.Contains(log, line => line.Contains("INITLIB not finished: CALL INITLIB/NOSUCH failed") && line.Contains("tried again at the next BLDLIB"));
         // The users were made; the data, after the commands, wasn't loaded.
         Assert.NotNull(machine.Store.FindUser("ALICE"));
         Assert.Equal(0, Count(machine, "SELECT count(*) FROM INITLIB.REGION"));

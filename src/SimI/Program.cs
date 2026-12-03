@@ -77,12 +77,10 @@ try
         Console.WriteLine("no user can sign on: set SIM_I_DEVELOPER_USER, or SIM_I_USER for the test user, in the settings (see .env.example)");
     if (users.Developer is { } developer)
         Console.WriteLine($"developer: {developer}, in the administrators' group {users.AdminGroup}: only its members use the web interface");
+    // The source folder is built when someone asks, with BLDLIB, not at each start: what's built is in the database.
+    machine.SourceDir = options.SourceDir;
     if (options.SourceDir is not null)
-    {
-        machine.Import(options.SourceDir, Log);
-        // A library new to Sim i runs its initial.json, once, as the developer unless it names someone.
-        machine.Initialize(options.SourceDir, users.Developer ?? "QSECOFR", Log);
-    }
+        Console.WriteLine($"source folder: {options.SourceDir} (BLDLIB builds what's new or changed in it)");
     var certificate = options.AnyTls
         ? Tls.LoadOrCreate(options.TlsCert, Tls.Names(options.Bind, options.ExtraTlsNames), Log)
         : null;

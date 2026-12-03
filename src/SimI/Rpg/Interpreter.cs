@@ -1147,11 +1147,14 @@ internal sealed partial class Interpreter
 
     private readonly Dictionary<string, Interpreter?> _bound = [];
 
-    /// <summary>The service program, activated in this job, that exports the procedure: through CTL-OPT BNDDIR, or any that has it.</summary>
+    /// <summary>The other modules the program (or service program) was bound from: their procedures are looked for first.</summary>
+    internal IReadOnlyList<StoredObject> BoundModules { get; init; } = [];
+
+    /// <summary>The service program, activated in this job, that exports the procedure: a module the program was bound from, through CTL-OPT BNDDIR, or any that has it.</summary>
     private Interpreter? Bound(string procedure)
     {
         if (_bound.TryGetValue(procedure, out var known)) return known;
-        var found = _machine.FindExport(procedure, _program.BindingDirectories, _host, _library);
+        var found = _machine.FindExport(procedure, _program.BindingDirectories, _host, _library, BoundModules);
         _bound[procedure] = found;
         return found;
     }
