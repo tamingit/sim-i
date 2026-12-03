@@ -101,7 +101,7 @@ internal sealed partial class Interpreter
     {
         if (!disk.Open) throw new RpgError(1211, $"File {disk.Declaration.Name} isn't open.");
         var op = statement.Op;
-        var keys = statement.Keys is { } list ? SearchValues(list, frame) : null;
+        var keys = statement.Keys is { } list ? KeyTyped(disk, SearchValues(list, frame)) : null;
         switch (op)
         {
             case "CHAIN":
@@ -123,6 +123,7 @@ internal sealed partial class Interpreter
             case "SETLL" or "SETGT":
             {
                 disk.Reset();
+                _equal = false;
                 if (keys is [SpecialValue { Name: "*LOVAL" or "*START" }] && op == "SETLL" || keys is [SpecialValue { Name: "*START" }])
                     break;
                 if (keys is [SpecialValue { Name: "*HIVAL" or "*END" }])
@@ -137,10 +138,12 @@ internal sealed partial class Interpreter
                     var rrn = (long)Values.ToDecimal(keys![0]);
                     disk.After = [op == "SETLL" ? rrn - 1 : rrn];
                     disk.Equal = Count(disk, $"{disk.File.RowId} = @k0", [rrn]) > 0;
+                    _equal = disk.Equal;
                     break;
                 }
                 disk.Bound = (keys!, op == "SETLL");
                 disk.Equal = Count(disk, Equal(disk, keys!.Length), keys) > 0;
+                _equal = disk.Equal;
                 disk.Found = op == "SETLL"
                     ? Count(disk, $"{Row(disk, disk.Keys.Take(keys.Length))} >= {Row(keys.Length)}", keys) > 0
                     : Count(disk, $"{Row(disk, disk.Keys.Take(keys.Length))} > {Row(keys.Length)}", keys) > 0;
@@ -207,6 +210,26 @@ internal sealed partial class Interpreter
             default:
                 throw new RpgError(1299, $"{op} isn't an operation on a database file.");
         }
+    }
+
+    /// <summary>
+    /// The search argument's figurative constants (*ZEROS CHAIN FILE, *BLANKS SETLL ...) as the key field each is compared
+    /// with has them: zeros for a number, blanks for characters. *LOVAL, *HIVAL, *START and *END position the file, as they are.
+    /// </summary>
+    private static object[] KeyTyped(DiskState disk, object[] keys)
+    {
+        if (!keys.Any(k => k is SpecialValue { Name: not ("*KEY" or "*LOVAL" or "*HIVAL" or "*START" or "*END") })) return keys;
+        var typed = (object[])keys.Clone();
+        for (var i = 0; i < typed.Length; i++)
+        {
+            if (typed[i] is not SpecialValue { Name: not ("*KEY" or "*LOVAL" or "*HIVAL" or "*START" or "*END") } special) continue;
+            var key = i < disk.File.Keys.Count ? disk.File.Keys[i].Field : null;
+            var field = key is null ? null : disk.File.Fields.FirstOrDefault(f => f.Name.Equals(key, StringComparison.OrdinalIgnoreCase)
+                || f.Column?.Trim('"').Equals(key.Trim('"'), StringComparison.OrdinalIgnoreCase) == true);
+            typed[i] = field is not null ? Values.Convert(special, field.Type)
+                : special.Name is "*ZERO" or "*ZEROS" ? 0m : Values.ToText(special);
+        }
+        return typed;
     }
 
     /// <summary>The search argument's values: a list of them, %KDS(ds : n), or a special value.</summary>

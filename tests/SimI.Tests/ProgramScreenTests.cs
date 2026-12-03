@@ -89,6 +89,45 @@ public class ProgramScreenTests
     }
 
     [Fact]
+    public async Task FileLevelFunctionKeysWithNoIndicatorEndAWideScreenAsUsrinfouReadsThem()
+    {
+        using var machine = Machine.Open();
+        // As USRINFOD has it: wide only, F3 and F12 for the file, with no indicators.
+        Create(machine, "INFOD", "DSPF", string.Join('\n',
+            Dds("DSPSIZ(27 132 *DS4)"),
+            Dds("CF03"),
+            Dds("CF12"),
+            Dds(spec: "R", name: "URECORD"),
+            Dds("'Update User Information'", row: "1", column: "25"),
+            Dds("CHECK(LC)", name: "FNAME", length: "20", type: "A", usage: "B", row: "9", column: "32")));
+        // As USRINFOU reads the key: the file information data structure's position 369.
+        Create(machine, "INFOU", "RPGLE", string.Join('\n',
+            "     Finfod     cf   e             workstn infds(Dinfo)",
+            "     Ddinfo            ds",
+            "     Dcfkey                  369    369",
+            "     Dexit             c                   const(X'33')",
+            "     Dcancel           c                   const(X'3C')",
+            "     C/free",
+            "        exfmt urecord;",
+            "        if cfkey = exit;",
+            "          dsply 'F3 pressed';",
+            "        elseif cfkey = cancel;",
+            "          dsply 'F12 pressed';",
+            "        else;",
+            "          dsply 'Enter pressed';",
+            "        endif;",
+            "        *inlr = *on;",
+            "      /end-free"));
+        await using var host = await TelnetServer.StartAsync(machine: machine);
+        await using var client = await SignOnAsync(host);
+
+        await CommandAsync(client, "call infou");
+        await client.WaitForTextAsync("Update User Information");
+        await client.PressAsync(new FunctionKey("F3"));
+        await client.WaitForTextAsync("F3 pressed");
+    }
+
+    [Fact]
     public async Task AProgramShowsItsDisplayFileAndReadsWhatIsTyped()
     {
         using var machine = Machine.Open();

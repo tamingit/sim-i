@@ -387,11 +387,24 @@ internal sealed class FixedForm
         if (name.Length == 0 && kind.Length == 0 && from.Length == 0 && to.Length == 0 && dataType == ' ' && keywords.Length > 0 && !external && _out.Count > 0)
         {
             var last = _out[^1];
-            _out[^1] = last with { Text = last.Text + " " + keywords };
+            var text = last.Text + " " + keywords;
+            // DIM after a subfield's positions: they span the whole array, so its elements are that much shorter.
+            if (_spanned is { } spanned && spanned.Index == _out.Count - 1 && Dim(keywords) is { } dim && ElementTo(spanned.From, spanned.To, dim) is { } elementTo)
+            {
+                var element = TypeOf(n, spanned.From, elementTo, spanned.DataType, spanned.Decimals, keywords, spanned.InStructure);
+                var typeAt = text.IndexOf(" " + spanned.Type, StringComparison.Ordinal);
+                if (typeAt >= 0) text = text[..typeAt] + " " + element + text[(typeAt + 1 + spanned.Type.Length)..];
+                _spanned = null;
+            }
+            _out[^1] = last with { Text = text };
             return;
         }
+        _spanned = null;
         if (kind.Length > 0 || _group is null) EndGroup(n);
+        // A subfield's from and to positions with DIM span the whole array: each element is its share of them.
+        if (from.Length > 0 && Dim(keywords) is { } inlineDim && ElementTo(from, to, inlineDim) is { } inlineTo) to = inlineTo;
         var type = TypeOf(n, from, to, dataType, decimals, keywords, inStructure: _group == "DS");
+        var spans = from.Length > 0 && kind.Length == 0 && Dim(keywords) is null;
         switch (kind)
         {
             case "S":
@@ -437,12 +450,27 @@ internal sealed class FixedForm
                 // E: one of the structure's external fields, renamed (EXTFLD) or with an INZ of its own.
                 if (external && _group == "DS" && !keywords.Contains("EXTFLD", StringComparison.OrdinalIgnoreCase)) keywords = ("EXTFLD " + keywords).TrimEnd();
                 Emit(n, $"{(name.Length == 0 ? "*N" : name)} {type}{position} {keywords}".TrimEnd());
+                if (spans) _spanned = (_out.Count - 1, from, to, dataType, decimals, _group == "DS", type);
                 break;
             default:
                 Problem(n, $"{kind} isn't a definition type: S, C, DS, PR or PI");
                 break;
         }
     }
+
+    /// <summary>The subfield just emitted with from and to positions and no DIM yet: a DIM on the lines after it divides them.</summary>
+    private (int Index, string From, string To, char DataType, string Decimals, bool InStructure, string Type)? _spanned;
+
+    /// <summary>DIM(n)'s number of elements, when it's a number.</summary>
+    private static int? Dim(string keywords) =>
+        System.Text.RegularExpressions.Regex.Match(keywords, @"\bDIM\s*\(\s*(\d+)\s*\)", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } m
+            && int.TryParse(m.Groups[1].Value, out var count) && count > 0 ? count : null;
+
+    /// <summary>The to position of an array's first element, when its from and to positions are for all <paramref name="dim"/> of them.</summary>
+    private static string? ElementTo(string from, string to, int dim) =>
+        dim > 1 && int.TryParse(from, out var start) && int.TryParse(to, out var end) && end >= start && (end - start + 1) % dim == 0
+            ? (start + (end - start + 1) / dim - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : null;
 
     /// <summary>The free-form type of a definition from its positions or length, data type and decimals.</summary>
     private string TypeOf(int n, string from, string to, char dataType, string decimals, string keywords, bool inStructure)

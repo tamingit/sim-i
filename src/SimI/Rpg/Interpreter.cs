@@ -83,6 +83,9 @@ internal sealed partial class Interpreter
     private int _calls;
     private bool _eof;
     private bool _found;
+
+    /// <summary>What the last SETLL or SETGT found: an exact match. %EQUAL without a file is this, as on an IBM i.</summary>
+    private bool _equal;
     private bool _error;
     private int _status;
 
@@ -297,6 +300,8 @@ internal sealed partial class Interpreter
                 if (variable.Type.Occurs is { } occurs && cell.Type.Kind == RpgKind.Ds)
                     _occurrences[cell] = ([.. Enumerable.Repeat(cell.Ds.Text, Math.Max(1, Number(occurs, frame)))], 1);
                 if (variable.Name.Length > 0) frame.Variables[variable.Name] = cell;
+                // The program status data structure, named or not (D SDS has no name): filled in at the start and after an error.
+                if (variable.Type.Psds && cell.Type.Kind == RpgKind.Ds) _psds = cell;
                 // An unqualified data structure's subfields are variables in their own right.
                 if (cell.Type is { Kind: RpgKind.Ds, Dim: 0, Ds.Qualified: false })
                 {
@@ -941,6 +946,7 @@ internal sealed partial class Interpreter
             case SpecialExpr special:
                 if (special.Name == "*INLR" || special.Name.StartsWith("*IN") && special.Name.Length == 5 && char.IsDigit(special.Name[3]) || IsNamedIndicator(special.Name)) return Locate(e, frame).Get();
                 if (special.Name == "*NULL") return Pointer.Null;
+                if (JobDate(special.Name) is { } date) return date.Value;
                 return new SpecialValue(special.Name, special.All);
             case MemberExpr:
                 return Locate(e, frame).Get();
