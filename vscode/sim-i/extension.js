@@ -12,7 +12,7 @@ const { nameFromPath } = require("./related");
 
 /** The source types Sim i reads, by file extension. */
 const SOURCE = new Set([".rpgle", ".sqlrpgle", ".rpgleinc", ".dspf", ".prtf", ".pf", ".lf", ".sql", ".clle", ".clp", ".cmd", ".table", ".view", ".index", ".cpy", ".msgf"]);
-const DEBUGGED = "**/*.{rpgle,sqlrpgle,RPGLE,SQLRPGLE,Rpgle,Sqlrpgle}";
+const DEBUGGED = "**/*.{rpgle,sqlrpgle,clle,clp,RPGLE,SQLRPGLE,CLLE,CLP,Rpgle,Sqlrpgle,Clle,Clp}";
 
 let secrets, diagnostics, output, cookie = null;
 
@@ -242,13 +242,13 @@ async function upload(uris, quiet) {
 class Configurations {
   /**
    * F5 with no launch.json: VS Code asks this first, with an empty configuration, and gives up silently when no
-   * provider gives it a type. With an RPG source file open, it's a launch of that file's program.
+   * provider gives it a type. With an RPG or CL source file open, it's a launch of that file's program.
    */
   resolveDebugConfiguration(folder, config) {
     if (config.type || config.request || config.name) return config;
     const editor = vscode.window.activeTextEditor;
     if (!editor || !isSource(editor.document.uri)) {
-      vscode.window.showInformationMessage("Sim i: open an RPG source file to debug its program.");
+      vscode.window.showInformationMessage("Sim i: open an RPG or CL source file to debug its program.");
       return undefined;
     }
     return { type: "sim-i", request: "launch", name: "Sim i: call this program" };
@@ -260,7 +260,7 @@ class Configurations {
     if (!config.type && !config.request) {
       // F5 with no launch.json: call the program of the file that's open.
       if (!editor || !isSource(editor.document.uri)) {
-        vscode.window.showInformationMessage("Sim i: open an RPG source file to debug its program.");
+        vscode.window.showInformationMessage("Sim i: open an RPG or CL source file to debug its program.");
         return undefined;
       }
       config = { type: "sim-i", request: "launch", name: "Sim i: call this program" };

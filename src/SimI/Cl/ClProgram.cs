@@ -414,15 +414,25 @@ internal sealed partial class ClProgram
         Goto,
     }
 
-    private sealed class Run(Machine machine, IJobHost host, int depth, string name)
+    private sealed class Run
     {
-        public Machine Machine { get; } = machine;
-        public IJobHost Host { get; } = host;
-        public int Depth { get; } = depth;
-        public string Name { get; } = name;
+        public Run(Machine machine, IJobHost host, int depth, string name, string library)
+        {
+            (Machine, Host, Depth, Name) = (machine, host, depth, name);
+            Debug = new DebugView(this, library);
+        }
+
+        public Machine Machine { get; }
+        public IJobHost Host { get; }
+        public int Depth { get; }
+        public string Name { get; }
         public Dictionary<string, Cell> Variables { get; } = [];
         public int Line { get; set; }
 
+        /// <summary>The call as the debugger sees it, the frame it's in (the mainline's or a subroutine's), and the line it was last told of.</summary>
+        public DebugView Debug { get; }
+        public object Frame { get; set; } = new DebugFrame(null);
+        public int ReportedLine { get; set; }
         /// <summary>The label a GOTO goes to.</summary>
         public string? Target { get; set; }
 
@@ -434,9 +444,11 @@ internal sealed partial class ClProgram
     }
 
     /// <summary>Runs the program with these arguments, by reference. Throws RpgHalt when it ends with an escape message.</summary>
-    public void Call(string name, IReadOnlyList<Cell> arguments, Machine machine, IJobHost host, int depth)
+    public void Call(string name, IReadOnlyList<Cell> arguments, Machine machine, IJobHost host, int depth, string library = "")
     {
-        var run = new Run(machine, host, depth, name);
+        var run = new Run(machine, host, depth, name, library);
+        // The debugger's stack: what this call adds comes off it when it returns.
+        var debugMark = machine.Debugger.Enter();
         try
         {
             foreach (var d in _declares)
@@ -474,11 +486,18 @@ internal sealed partial class ClProgram
         }
         catch (ClEscape e)
         {
+            // An escape message no MONMSG took: a debugger that wants errors sees the program where it happened.
+            machine.Debugger.Failed(run.Debug, $"{e.MessageId} {e.Message}");
             throw new RpgHalt(e.Message, e.MessageId);
         }
         catch (RpgError e)
         {
+            machine.Debugger.Failed(run.Debug, e.Message);
             throw new RpgHalt($"{name} ended in error at line {run.Line}: {e.Message}", "CPF0001");
+        }
+        finally
+        {
+            machine.Debugger.Leave(debugMark);
         }
     }
 
@@ -504,6 +523,8 @@ internal sealed partial class ClProgram
             {
                 var at = IndexOf(body, target);
                 if (at < 0) return Flow.Goto;
+                // A GOTO's label is a line the debugger is told of again, even the one it's on.
+                run.ReportedLine = 0;
                 flow = body[at] is Label ? Flow.Next : ExecuteFrom(body[at], target, run);
                 i = at + 1;
                 target = null;
@@ -578,7 +599,11 @@ internal sealed partial class ClProgram
     {
         if (node is null) return Flow.Next;
         run.Line = node.Line;
-        if (node is not Block && node.Line > 0) run.Host.State.Profiler?.Line(node.Line);
+        if (node is not Block && node.Line > 0)
+        {
+            run.Host.State.Profiler?.Line(node.Line);
+            Statement(run, node.Line);
+        }
         run.Host.Cancelled.ThrowIfCancellationRequested();
         switch (node)
         {
@@ -596,6 +621,8 @@ internal sealed partial class ClProgram
                 while (true)
                 {
                     if (!loop.Until && !Values.ToBool(Truth(Evaluate(loop.Condition, run)))) break;
+                    // Each time round is a new statement for the debugger, a body of one line too.
+                    run.ReportedLine = 0;
                     var flow = Execute(loop.Body, run);
                     if (flow == Flow.Leave) break;
                     if (flow is Flow.Return or Flow.ReturnFromSubroutine or Flow.Goto) return flow;
@@ -640,6 +667,7 @@ internal sealed partial class ClProgram
         var by = Values.ToDecimal(Evaluate(loop.By, run));
         while (by >= 0 ? Values.ToDecimal(variable.Get()) <= Values.ToDecimal(Evaluate(loop.To, run)) : Values.ToDecimal(variable.Get()) >= Values.ToDecimal(Evaluate(loop.To, run)))
         {
+            run.ReportedLine = 0;
             var flow = Execute(loop.Body, run);
             if (flow == Flow.Leave) break;
             if (flow is Flow.Return or Flow.ReturnFromSubroutine or Flow.Goto) return flow;
@@ -824,7 +852,19 @@ internal sealed partial class ClProgram
             {
                 var name = c.Value("SUBR", 0)?.ToUpperInvariant() ?? "";
                 if (!_subroutines.TryGetValue(name, out var subroutine)) throw new ClEscape("CPF0001", $"Subroutine {name} isn't in the program.");
-                var flow = Execute(subroutine, run);
+                // A frame of its own for the debugger, as a procedure has.
+                var outer = run.Frame;
+                run.Frame = new DebugFrame(name);
+                Flow flow;
+                try
+                {
+                    flow = Execute(subroutine, run);
+                }
+                finally
+                {
+                    run.Frame = outer;
+                    run.ReportedLine = 0;
+                }
                 return flow == Flow.Return ? Flow.Return : Flow.Next;
             }
             case "CALLPRC":
