@@ -26,6 +26,15 @@ public static class NegativeResponse
     public const int NoEscape = 0x10050131;
     public const int ErrorWindowNotValid = 0x10050132;
     public const int ErrorWindowLineInUse = 0x10050133;
+    /// <summary>More than 128 windows on the screen.</summary>
+    public const int WindowLimit = 0x1005013e;
+
+    /// <summary>WRITE DATA where no entry field starts.</summary>
+    public const int WriteDataNotEntryField = 0x10050140;
+
+    /// <summary>WRITE DATA with too much data, or without its write flag.</summary>
+    public const int WriteDataLength = 0x10050141;
+
     public const int DataNotValid = 0x10050142;
 
     /// <summary>The negative response record, framed for Telnet.</summary>

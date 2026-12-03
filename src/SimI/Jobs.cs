@@ -27,6 +27,13 @@ internal sealed class JobState(string name = "QPADEV0001", bool wide = false)
     /// <summary>Whether the job's display can show 27 x 132 (a 3477-FC, 3180-2 and the like).</summary>
     public bool Wide { get; set; } = wide;
 
+    /// <summary>
+    /// Whether the job's display declared the enhanced user interface in its QUERY reply: its
+    /// windows, selection fields and continued, highlighted and progressing entry fields are
+    /// then sent as such (CREATE WINDOW, DEFINE SELECTION FIELD, FCWs), as the IBM i sends them.
+    /// </summary>
+    public bool Enhanced { get; set; }
+
     /// <summary>The job's current directory in the integrated file system (CHGCURDIR), where relative paths start.</summary>
     public string CurrentDirectory { get; set; } = "/";
 

@@ -34,6 +34,49 @@ internal static class Stream5250
     public static byte[] Sf(int ffw, int attribute, int length) =>
         [0x1d, (byte)(ffw >> 8), (byte)(ffw & 0xff), (byte)attribute, (byte)(length >> 8), (byte)(length & 0xff)];
 
+    /// <summary>SF with field control words (FCWs) between the format word and the attribute.</summary>
+    public static byte[] Sf(int ffw, IReadOnlyList<int> fcws, int attribute, int length) =>
+        fcws.Count == 0
+            ? Sf(ffw, attribute, length)
+            : Join([0x1d, (byte)(ffw >> 8), (byte)(ffw & 0xff)], [.. fcws.SelectMany(w => new[] { (byte)(w >> 8), (byte)(w & 0xff) })],
+                [(byte)attribute, (byte)(length >> 8), (byte)(length & 0xff)]);
+
+    /// <summary>
+    /// WRITE TO DISPLAY STRUCTURED FIELD (WDSF, X'15'): an enhanced interface structured field
+    /// of class X'D9' (IBM 5494 Functions Reference SC30-3533-04, 15-24 to 15-95).
+    /// </summary>
+    public static byte[] Wdsf(int type, params byte[][] data)
+    {
+        var body = Join(data);
+        var length = body.Length + 4;
+        return Join([0x15, (byte)(length >> 8), (byte)(length & 0xff), 0xd9, (byte)type], body);
+    }
+
+    /// <summary>A minor structure of a structured field: its length (including the length byte), type and data.</summary>
+    public static byte[] Minor(int type, params byte[][] data)
+    {
+        var body = Join(data);
+        return Join([(byte)(body.Length + 2), (byte)type], body);
+    }
+
+    /// <summary>The 5250 QUERY command (WRITE STRUCTURED FIELD, class X'D9', type X'70'), which the IBM i sends as a session starts.</summary>
+    public static readonly byte[] Query = [Esc, 0xf3, 0x00, 0x05, 0xd9, 0x70, 0x00];
+
+    /// <summary>
+    /// A 5250 QUERY reply: whether the display has the enhanced user interface (byte 4 of its
+    /// device capabilities, bit 6, X'02'). Null for a record that isn't a QUERY reply.
+    /// </summary>
+    public static bool? EnhancedQueryReply(byte[] bytes)
+    {
+        if (Records.Parse(bytes) is not ParsedRecord.Data { Record: var record }) return null;
+        var data = record.Data;
+        // Cursor row and column, AID X'88', the length, class X'D9', type X'70', X'80', then
+        // the reply's fields: the device capabilities start 49 bytes in.
+        const int capabilities = 49;
+        if (data.Length < capabilities + 5 || data[2] != 0x88 || data[5] != 0xd9 || data[6] != 0x70) return null;
+        return (data[capabilities + 4] & 0x02) != 0;
+    }
+
     /// <summary>Start of header, with the row errors show on.</summary>
     public static byte[] Header(int errorRow) => [0x01, 0x07, 0x00, 0x00, 0x00, (byte)errorRow, 0x00, 0x00, 0x00];
 

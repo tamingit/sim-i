@@ -3,6 +3,7 @@
 // Screens are drawn into a ScreenImage first, so a window can go over what's under it: the
 // file's own records, or (an ASSUME file's window) what the job last showed.
 
+using System.Globalization;
 using SimI.Rpg;
 using static SimI.Stream5250;
 
@@ -46,8 +47,14 @@ internal sealed class ScreenImage(int rows, int columns)
         for (var i = 0; i < text.Length && column + i <= Math.Min(last, Columns); i++) Put(row, column + i, text[i] < 0x20 ? (byte)0x40 : text[i]);
     }
 
+    /// <summary>What's at (row, column): a byte, or 0 where nothing was put.</summary>
+    public byte At(int row, int column) => IsWritten(row, column) ? _cells[(row - 1) * Columns + column - 1] : (byte)0;
+
     /// <summary>The image as 5250 orders: an SBA and the bytes for each run of written positions.</summary>
-    public byte[] Orders()
+    public byte[] Orders() => Orders((_, _) => true);
+
+    /// <summary>The written positions <paramref name="include"/> picks, as 5250 orders.</summary>
+    public byte[] Orders(Func<int, int, bool> include)
     {
         var orders = new List<byte>();
         for (var row = 1; row <= Rows; row++)
@@ -55,13 +62,13 @@ internal sealed class ScreenImage(int rows, int columns)
             var column = 1;
             while (column <= Columns)
             {
-                if (!IsWritten(row, column))
+                if (!IsWritten(row, column) || !include(row, column))
                 {
                     column++;
                     continue;
                 }
                 orders.AddRange(Sba(row, column));
-                while (column <= Columns && IsWritten(row, column)) orders.Add(_cells[(row - 1) * Columns + column++ - 1]);
+                while (column <= Columns && IsWritten(row, column) && include(row, column)) orders.Add(_cells[(row - 1) * Columns + column++ - 1]);
             }
         }
         return [.. orders];
@@ -88,8 +95,20 @@ internal sealed class DisplaySession(
         public int Top { get; set; }
     }
 
-    /// <summary>An input field on the screen: where it is, its record, and the subfile record it belongs to, if any.</summary>
-    private sealed record Target(int Row, int Column, DisplayField Field, string? Subfile, int Number, string Record);
+    /// <summary>
+    /// An input field on the screen: where it is, its record, and the subfile record it belongs to, if any.
+    /// <paramref name="Part"/> is a line of a continued field (CNTFLD) or a choice of a multiple
+    /// choice field shown as separate fields, from 1; 0 when the field is one field.
+    /// <paramref name="Structured"/>: sent with the enhanced interface (DEFINE SELECTION FIELD, or a continued entry field).
+    /// </summary>
+    private sealed record Target(int Row, int Column, DisplayField Field, string? Subfile, int Number, string Record, int Part = 0, bool Structured = false);
+
+    /// <summary>
+    /// The orders of an input field, built once the screen's fields are known: where its data
+    /// starts, for numbering the fields as the display does (FLDCSRPRG names the next one by its
+    /// number), and its orders given the number of the field after it (0: none).
+    /// </summary>
+    private sealed record InputField(int Row, int Column, string? Name, string? Next, string? Subfile, int Number, Func<int, byte[]> Orders);
 
     /// <summary>A named field on the screen, for RTNCSRLOC: where it is, and its record.</summary>
     private sealed record Placed(int Row, int Column, int Width, string Record, string Field);
@@ -374,7 +393,13 @@ internal sealed class DisplaySession(
         foreach (var target in _targets)
         {
             var field = target.Field;
-            var text = input.FieldAt(target.Row, target.Column);
+            if (field.Selection is not null)
+            {
+                if (SelectionProblem(target, input) is { } wrong) return (target, wrong);
+                continue;
+            }
+            if (target.Part > 1) continue;
+            var text = TextOf(target, input);
             string? problem = null;
             if (text is null)
             {
@@ -420,7 +445,7 @@ internal sealed class DisplaySession(
     /// <summary>CHANGE(nn): on when the user changed the field (or, on a record, any of its fields); off when not.</summary>
     private void Changes(ReceivedInput input)
     {
-        var changed = _targets.Where(t => input.FieldAt(t.Row, t.Column) is not null).ToList();
+        var changed = _targets.Where(t => t.Field.Selection is not null ? input.FieldAt(t.Row, t.Column) is not null : TextOf(t, input) is not null).ToList();
         foreach (var name in _shown)
         {
             var format = File.Records[name];
@@ -460,8 +485,15 @@ internal sealed class DisplaySession(
     {
         foreach (var target in _targets)
         {
-            var text = input.FieldAt(target.Row, target.Column);
             var field = target.Field;
+            if (field.Selection is not null)
+            {
+                ApplySelection(target, input);
+                continue;
+            }
+            // A continued field shown a field a line comes back whole with its first line.
+            if (target.Part > 1) continue;
+            var text = TextOf(target, input);
             if (text is null)
             {
                 // An input-only field nobody typed in comes back empty.
@@ -488,6 +520,98 @@ internal sealed class DisplaySession(
         }
     }
 
+    /// <summary>
+    /// What the user typed in a field, or null when it wasn't sent. A continued field shown a
+    /// field a line (CNTFLD without the enhanced interface) is its lines together, each line not
+    /// sent as it was; the enhanced interface sends it as one field.
+    /// </summary>
+    private string? TextOf(Target target, ReceivedInput input)
+    {
+        if (target.Part == 0 || target.Field.Lines <= 1) return input.FieldAt(target.Row, target.Column);
+        var field = target.Field;
+        var lines = Enumerable.Range(0, field.Lines).Select(i => input.FieldAt(target.Row + i, target.Column)).ToList();
+        if (lines.All(l => l is null)) return null;
+        var current = Format(field, CurrentValue(target)).PadRight(field.Length);
+        var width = field.ContinuedWidth;
+        return string.Concat(lines.Select((line, i) =>
+        {
+            var length = Math.Min(width, field.Length - i * width);
+            return (line ?? current.Substring(i * width, length)).PadRight(length)[..length];
+        }));
+    }
+
+    /// <summary>The field's value as the program left it: its variable, or its subfile record's.</summary>
+    private object CurrentValue(Target target) =>
+        target.Subfile is null ? Variable(target.Field).Get()
+        : SubfileOf(target.Subfile).Rows.TryGetValue(target.Number, out var row) ? row.Values.GetValueOrDefault(target.Field.Name!, target.Field.Numeric ? 0m : "")
+        : target.Field.Numeric ? 0m : "";
+
+    private void SetValue(Target target, object value)
+    {
+        if (target.Subfile is null)
+        {
+            Variable(target.Field).Set(value);
+        }
+        else if (SubfileOf(target.Subfile).Rows.TryGetValue(target.Number, out var row))
+        {
+            row.Values[target.Field.Name!] = value;
+            row.Changed = true;
+        }
+    }
+
+    /// <summary>
+    /// What the user chose in a selection field, into its field (the choice's number, or how
+    /// many are chosen) and a multiple choice field's CHCCTL fields (1 chosen, 0 not). The
+    /// enhanced interface sends X'1F' plus the choice's place among those shown (X'0000' for
+    /// none), or a byte for each choice, X'F1' when it's chosen (15-67).
+    /// </summary>
+    private void ApplySelection(Target target, ReceivedInput input)
+    {
+        var field = target.Field;
+        var shown = field.Choices.Where(c => c.When.Holds(On)).ToList();
+        if (field.Selection != SelectionKind.Multiple)
+        {
+            if (target.Structured)
+            {
+                if (input.BytesAt(target.Row, target.Column) is not { Length: >= 2 } bytes) return;
+                var place = (bytes[0] << 8 | bytes[1]) - 0x1f;
+                SetValue(target, (decimal)(place >= 1 && place <= shown.Count ? shown[place - 1].Number : 0));
+            }
+            else if (input.FieldAt(target.Row, target.Column) is { } typed)
+            {
+                SetValue(target, (decimal)(int.TryParse(typed.Trim(), out var chosen) ? chosen : 0));
+            }
+            return;
+        }
+        void Choose(SelectionChoice choice, bool chosen)
+        {
+            if (Control(field, choice.Number) != 2 && field.ChoiceControls.TryGetValue(choice.Number, out var name)) variable(name)?.Set(chosen ? 1m : 0m);
+        }
+        if (target.Structured)
+        {
+            if (input.BytesAt(target.Row, target.Column) is not { } bytes) return;
+            for (var i = 0; i < shown.Count; i++) Choose(shown[i], i < bytes.Length && bytes[i] == 0xf1);
+        }
+        else if (input.FieldAt(target.Row, target.Column) is { } typed && target.Part >= 1 && target.Part <= shown.Count)
+        {
+            Choose(shown[target.Part - 1], typed.Trim().Length > 0);
+        }
+        else return;
+        SetValue(target, (decimal)shown.Count(c => Control(field, c.Number) == 1));
+    }
+
+    /// <summary>A number typed for a single choice field without the enhanced interface that isn't one of its choices, or is one not available.</summary>
+    private string? SelectionProblem(Target target, ReceivedInput input)
+    {
+        if (target.Structured || target.Field.Selection == SelectionKind.Multiple || input.FieldAt(target.Row, target.Column) is not { } typed) return null;
+        if (typed.Trim().Length == 0) return null;
+        var field = target.Field;
+        return int.TryParse(typed.Trim(), out var chosen)
+            && (chosen == 0 || field.Choices.Any(c => c.Number == chosen && c.When.Holds(On) && Control(field, c.Number) != 2))
+            ? null
+            : "Value entered for field is not valid.";
+    }
+
     // ---- painting ----
 
     /// <summary>Where a record's positions are on the screen: added to its lines and positions, and how far it may go.</summary>
@@ -502,7 +626,7 @@ internal sealed class DisplaySession(
     {
         _targets.Clear();
         _placed.Clear();
-        var inputs = new List<byte[]>();
+        var inputs = new List<InputField>();
         (int Row, int Column)? cursor = null;
         (int Row, int Column)? firstInput = null;
         var windows = _shown.Where(n => File.Records[n].Window is not null).ToList();
@@ -537,9 +661,70 @@ internal sealed class DisplaySession(
         var at = cursor ?? firstInput;
         var control = (byte)((read ? 0x18 : 0x00) | (alarm ? 0x04 : 0x00));
         byte[] clear = again ? [] : image.Wide ? [Esc, 0x20, 0x00] : ClearUnit;
+        // With the enhanced interface, a window is a CREATE WINDOW: what's under it first, then the
+        // window (which clears its inside), then what's in it. One at column 1 has no room for its
+        // border's attribute, so it's drawn with characters as for any display.
+        var created = job.Enhanced ? windows.Select(n => WindowOf(File.Records[n])).Where(w => w.Column >= 2).ToList() : [];
+        var orders = created.Count == 0 ? image.Orders() : Join([image.Orders((r, c) => !created.Any(w => Covers(w, r, c))),
+            .. created.Select(w => Join(Sba(w.Row, w.Column - 1), CreateWindow(w), image.Orders((r, c) => Inside(w, image, r, c))))]);
         return HostRecord(read ? 0x03 : 0x02, Join(clear,
-            [Esc, 0x11, 0x00, control], Header(image.Rows), image.Orders(), Join([.. inputs]), at is { } c ? Ic(c.Row, c.Column) : [],
+            [Esc, 0x11, 0x00, control], Header(image.Rows), orders, InputOrders(inputs), at is { } c ? Ic(c.Row, c.Column) : [],
             read ? ReadMdtFields : []));
+    }
+
+    /// <summary>
+    /// The input fields' orders. With the enhanced interface, FLDCSRPRG's field is named by its
+    /// number: the display numbers its fields in the order they are on the screen, from 1.
+    /// </summary>
+    private byte[] InputOrders(List<InputField> inputs)
+    {
+        var numbered = inputs.OrderBy(i => i.Row).ThenBy(i => i.Column).ToList();
+        int NumberOf(InputField from)
+        {
+            if (!job.Enhanced || from.Next is not { } next) return 0;
+            var to = numbered.FindIndex(i => i.Name == next && i.Subfile == from.Subfile && i.Number == from.Number);
+            if (to < 0) to = numbered.FindIndex(i => i.Name == next);
+            return to is >= 0 and < 255 ? to + 1 : 0;
+        }
+        return Join([.. inputs.Select(i => i.Orders(NumberOf(i)))]);
+    }
+
+    /// <summary>
+    /// The positions CREATE WINDOW draws, for a window whose border's top left corner is at
+    /// (Row, Column): the border's attribute is the position before it, and the attribute after
+    /// the right border is 4 positions past the inside.
+    /// </summary>
+    private static bool Covers(Window w, int row, int column) =>
+        row >= w.Row && row <= w.Row + w.Lines + 1 && column >= w.Column - 1 && column <= w.Column + w.Positions + 4;
+
+    /// <summary>
+    /// The inside of a window CREATE WINDOW drew: its lines, from the attribute after the left
+    /// border to the last position before the right one. The attribute position goes only when a
+    /// field's attribute is there, not the border character this image has.
+    /// </summary>
+    private static bool Inside(Window w, ScreenImage image, int row, int column) =>
+        row > w.Row && row <= w.Row + w.Lines && column >= w.Column + 1 && column <= w.Column + w.Positions + 1
+        && (column > w.Column + 1 || (image.At(row, column) & 0xe0) == 0x20);
+
+    /// <summary>
+    /// CREATE WINDOW (WDSF type X'51', 15-35 to 15-41): *RSTCSR keeps the cursor inside; the
+    /// border's attribute and characters from WDWBORDER, else the display's own; the title from WDWTITLE.
+    /// </summary>
+    private static byte[] CreateWindow(Window w)
+    {
+        var minors = new List<byte[]>();
+        if (w.BorderColor is not null || w.BorderAttributes.Count > 0 || w.OwnCharacters)
+        {
+            var border = Attribute([.. w.BorderAttributes], w.BorderColor ?? "BLU", false);
+            minors.Add(Minor(0x01, [(byte)(w.OwnCharacters ? 0x80 : 0x00), border, border], w.OwnCharacters ? Text(w.BorderCharacters) : new byte[8]));
+        }
+        if (w.Title is { Length: > 0 } title)
+        {
+            // Centered (the default) or a footer; no attribute unless WDWTITLE gives a color.
+            var attribute = w.TitleColor is { } color ? Attribute([], color, false) : (byte)0;
+            minors.Add(Minor(0x10, [(byte)(w.TitleBottom ? 0x20 : 0x00), attribute, attribute, 0x00], Text(title)));
+        }
+        return Wdsf(0x51, [[(byte)(w.RestrictCursor ? 0x80 : 0x00), 0x00, 0x00, (byte)w.Lines, (byte)w.Positions], .. minors]);
     }
 
     /// <summary>A window's border, with its title, and its inside cleared.</summary>
@@ -578,7 +763,7 @@ internal sealed class DisplaySession(
         }
     }
 
-    private void PaintRecord(RecordFormat format, ScreenImage image, Area area, bool active, List<byte[]> inputs,
+    private void PaintRecord(RecordFormat format, ScreenImage image, Area area, bool active, List<InputField> inputs,
         ref (int Row, int Column)? cursor, ref (int Row, int Column)? firstInput, ref string? message)
     {
         if (format.Controls is not { } controlled)
@@ -652,7 +837,7 @@ internal sealed class DisplaySession(
     }
 
     private void Fields(RecordFormat format, string recordName, Area area, int offset, Func<DisplayField, object> value, string? subfile, int number,
-        ScreenImage image, bool active, List<byte[]> inputs, ref (int Row, int Column)? cursor, ref (int Row, int Column)? firstInput, ref string? message)
+        ScreenImage image, bool active, List<InputField> inputs, ref (int Row, int Column)? cursor, ref (int Row, int Column)? firstInput, ref string? message)
     {
         var lastRow = area.LastRow;
         var lastColumn = area.Column > 0 ? area.LastColumn : image.Columns;
@@ -694,9 +879,31 @@ internal sealed class DisplaySession(
                 programProtect = (b & 0x80) != 0;
             }
             var input = active && field.Input && !attributes.Contains("PR") && !programProtect && !_protected.Contains(recordName);
+            if (field.Selection is not null)
+            {
+                if (field.Name is not null) _placed.Add(new Placed(row, column, field.Width, recordName, field.Name));
+                if (PaintSelection(field, recordName, row, column, Math.Min(lastRow, image.Rows), lastColumn, value, subfile, number, image, input, inputs) is { } first)
+                {
+                    if (attributes.Contains("PC")) cursor ??= first;
+                    firstInput ??= first;
+                }
+                continue;
+            }
             var text = field.Text ?? SystemText(field) ?? MessageOf(field, value) ?? Format(field, value(field));
             if (column + text.Length - 1 > lastColumn) text = text[..Math.Max(0, lastColumn - column + 1)];
             var attribute = programAttribute ?? Attribute(attributes, field.Colors.LastOrDefault(c => c.When.Holds(On)).Color, field.Input && !attributes.Contains("PR"));
+            if (field.Lines > 1 && column > 1)
+            {
+                if (field.Name is not null) _placed.Add(new Placed(row, column, field.ContinuedWidth, recordName, field.Name));
+                if (input && field.Usage == 'I') text = (field.Default ?? "").PadRight(field.Length)[..field.Length];
+                PaintContinued(field, recordName, row, column, Math.Min(lastRow, image.Rows), text, attribute, subfile, number, image, input, inputs);
+                if (input)
+                {
+                    if (attributes.Contains("PC")) cursor ??= (row, column);
+                    firstInput ??= (row, column);
+                }
+                continue;
+            }
             // The attribute goes in the position before the field.
             var (attributeRow, attributeColumn) = column > 1 ? (row, column - 1) : (row - 1, image.Columns);
             if (field.Name is not null) _placed.Add(new Placed(row, column, text.Length, recordName, field.Name));
@@ -707,7 +914,11 @@ internal sealed class DisplaySession(
             if (input)
             {
                 var ffw = field.Numeric ? 0x4300 : field.LowerCase ? 0x4000 : 0x4020;
-                inputs.Add(Join(Sba(attributeRow, attributeColumn), Sf(ffw, attribute, text.Length), field.Usage == 'B' ? Sanitized(Text(text)) : []));
+                var data = field.Usage == 'B' ? Sanitized(Text(text)) : [];
+                var entry = EntryFcw(field, attribute);
+                var length = text.Length;
+                inputs.Add(new InputField(row, column, field.Name, field.CursorNext, subfile, number,
+                    next => Join(Sba(attributeRow, attributeColumn), Sf(ffw, Fcws(entry, next), attribute, length), data)));
                 _targets.Add(new Target(row, column, field, subfile, number, recordName));
                 if (attributes.Contains("PC")) cursor ??= (row, column);
                 firstInput ??= (row, column);
@@ -718,6 +929,273 @@ internal sealed class DisplaySession(
             }
         }
     }
+
+    /// <summary>The FCWs of an entry field: ENTFLDATR's (X'89nn') and FLDCSRPRG's (X'88nn', the next field's number), when there are any.</summary>
+    private static List<int> Fcws(int? entry, int next, int? continued = null)
+    {
+        List<int> fcws = [];
+        if (continued is int part) fcws.Add(part);
+        if (entry is int highlight) fcws.Add(highlight);
+        if (next > 0) fcws.Add(0x8800 | next);
+        return fcws;
+    }
+
+    /// <summary>
+    /// ENTFLDATR, with the enhanced interface: the highlighted entry field FCW (X'89nn', 15-32),
+    /// with the attribute the field shows while the cursor is in it, for any display (bits 0-1 B'00').
+    /// Without a color or display attribute, the field's own in reverse image.
+    /// </summary>
+    private int? EntryFcw(DisplayField field, byte attribute)
+    {
+        if (!job.Enhanced || field.EntryAttributes is not var (color, attributes)) return null;
+        var shown = color is null && attributes.Count == 0 ? (byte)(attribute | 0x01) : Attribute([.. attributes], color, false);
+        // Reverse image, underlined and highlighted together would be nondisplay.
+        if (shown == 0x27) shown = 0x25;
+        return 0x8900 | (shown & 0x1f);
+    }
+
+    /// <summary>
+    /// A continued field (CNTFLD): a line of the field's width each, at the same position. With
+    /// the enhanced interface, one continued entry field (FCWs X'8601' first, X'8603' middle,
+    /// X'8602' last, 15-29), which the display sends back as one; otherwise a field a line.
+    /// </summary>
+    private void PaintContinued(DisplayField field, string recordName, int row, int column, int lastRow, string text, byte attribute,
+        string? subfile, int number, ScreenImage image, bool input, List<InputField> inputs)
+    {
+        var width = field.ContinuedWidth;
+        text = text.PadRight(field.Length)[..field.Length];
+        var lines = Enumerable.Range(0, field.Lines).Where(i => row + i <= lastRow)
+            .Select(i => (Row: row + i, Text: text.Substring(i * width, Math.Min(width, field.Length - i * width)))).ToList();
+        foreach (var line in lines)
+        {
+            image.Put(line.Row, column - 1, attribute);
+            image.Put(line.Row, column, Text(line.Text), image.Columns);
+            if (!input && attribute != Normal && !image.IsWritten(line.Row, column + line.Text.Length)) image.Put(line.Row, column + line.Text.Length, Normal);
+        }
+        if (!input) return;
+        var ffw = field.LowerCase ? 0x4000 : 0x4020;
+        byte[] Data(string shown) => field.Usage == 'B' ? Sanitized(Text(shown)) : [];
+        if (job.Enhanced && lines.Count > 1)
+        {
+            var entry = EntryFcw(field, attribute);
+            inputs.Add(new InputField(row, column, field.Name, field.CursorNext, subfile, number, next => Join([.. lines.Select((line, i) =>
+                Join(Sba(line.Row, column - 1),
+                    Sf(ffw, i == 0 ? Fcws(entry, next, 0x8601) : Fcws(null, 0, i == lines.Count - 1 ? 0x8602 : 0x8603), attribute, line.Text.Length),
+                    Data(line.Text)))])));
+            _targets.Add(new Target(row, column, field, subfile, number, recordName, Structured: true));
+            return;
+        }
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            inputs.Add(new InputField(line.Row, column, null, null, subfile, number, _ => Join(Sba(line.Row, column - 1), Sf(ffw, attribute, line.Text.Length), Data(line.Text))));
+            _targets.Add(new Target(line.Row, column, field, subfile, number, recordName, Part: i + 1));
+        }
+    }
+
+    // ---- selection fields ----
+
+    /// <summary>
+    /// The display attributes the IBM i gives a selection field's choices on a display without
+    /// GUI-like characters (the choice presentation minor structure, 15-61): the selection
+    /// cursor's, then available, selected and unavailable choices', and the indicators'.
+    /// </summary>
+    private static readonly byte[] Presentation = [0xe0, 0x00, 0x21, 0x00, 0x21, 0x00, 0x3b, 0x22, 0x20, 0x20, 0x20, 0x20, 0x3a, 0x24, 0x20, 0x20, 0x3a];
+
+    /// <summary>The choices shown (their option indicators on), and whether each is selected or not available (CHCCTL 2).</summary>
+    private List<(SelectionChoice Choice, bool Selected, bool Unavailable)> ChoicesOf(DisplayField field, Func<DisplayField, object> value)
+    {
+        var chosen = field.Selection == SelectionKind.Multiple ? -1 : (int)Values.ToDecimal(value(field));
+        return [.. field.Choices.Where(c => c.When.Holds(On)).Select(c =>
+        {
+            var control = Control(field, c.Number);
+            return (c, field.Selection == SelectionKind.Multiple ? control == 1 : c.Number == chosen && control != 2, control == 2);
+        })];
+    }
+
+    /// <summary>A choice's CHCCTL field: 0 available, 1 selected, 2 not available; 0 without one.</summary>
+    private int Control(DisplayField field, int choice) =>
+        field.ChoiceControls.TryGetValue(choice, out var name) && variable(name)?.Get() is { } held ? (int)Values.ToDecimal(held) : 0;
+
+    /// <summary>
+    /// How the choices are arranged: *NUMCOL columns or *NUMROW rows, filled a row at a time;
+    /// without either, push buttons in a row and other choices in a column.
+    /// </summary>
+    private static (int Rows, int Columns) Arrangement(DisplayField field, int count)
+    {
+        count = Math.Max(count, 1);
+        if (field.ChoiceColumns > 0)
+        {
+            var columns = Math.Min(field.ChoiceColumns, count);
+            return ((count + columns - 1) / columns, columns);
+        }
+        if (field.ChoiceRows > 0)
+        {
+            var rows = Math.Min(field.ChoiceRows, count);
+            var columns = (count + rows - 1) / rows;
+            return ((count + columns - 1) / columns, columns);
+        }
+        return field.Selection == SelectionKind.PushButtons ? (1, count) : (count, 1);
+    }
+
+    /// <summary>
+    /// A selection field: with the enhanced interface a DEFINE SELECTION FIELD, which the display
+    /// draws and handles; otherwise numbered choices with a field for the number (or for push
+    /// buttons that are keys, Fn=text), or a field before each choice of a multiple choice field.
+    /// Returns where its input starts, when it takes input.
+    /// </summary>
+    private (int Row, int Column)? PaintSelection(DisplayField field, string recordName, int row, int column, int lastRow, int lastColumn,
+        Func<DisplayField, object> value, string? subfile, int number, ScreenImage image, bool input, List<InputField> inputs)
+    {
+        var choices = ChoicesOf(field, value);
+        if (choices.Count == 0) return null;
+        var (rows, columns) = Arrangement(field, choices.Count);
+        if (input && job.Enhanced && column >= 2)
+            return DefineSelectionField(field, recordName, row, column, choices, rows, columns, subfile, number, inputs);
+        return field.Selection == SelectionKind.Multiple
+            ? PlainMultipleChoice(field, recordName, row, column, lastRow, lastColumn, choices, columns, subfile, number, image, input, inputs)
+            : PlainSingleChoice(field, recordName, row, column, lastRow, lastColumn, value, choices, columns, subfile, number, image, input, inputs);
+    }
+
+    /// <summary>
+    /// DEFINE SELECTION FIELD (WDSF type X'50', 15-44 to 15-67), as the IBM i sends it to a
+    /// display without GUI-like characters: a single choice field takes the choice's number
+    /// (single digits, or double when a choice's number is over 9), a multiple choice field has
+    /// an indicator before each choice, and push buttons a push button indicator around each.
+    /// The indicator starts where the field's attribute would be; the choices come after it.
+    /// </summary>
+    private (int Row, int Column) DefineSelectionField(DisplayField field, string recordName, int row, int column,
+        List<(SelectionChoice Choice, bool Selected, bool Unavailable)> choices, int rows, int columns, string? subfile, int number, List<InputField> inputs)
+    {
+        var kind = field.Selection!.Value;
+        var single = kind == SelectionKind.Single;
+        var digits = choices.Any(c => c.Choice.Number > 9) ? 2 : 1;
+        var prefix = kind switch { SelectionKind.Single => digits + 1, SelectionKind.Multiple => 2, _ => 0 };
+        // The address is the first choice's leading attribute.
+        var address = column - 1 + prefix;
+        var longest = choices.Max(c => c.Choice.Text.Length);
+        var textSize = kind switch { SelectionKind.Single => digits + 2 + longest, SelectionKind.PushButtons => longest + 2, _ => longest };
+        var mnemonics = choices.Any(c => c.Choice.Mnemonic is not null);
+        // Indicators (bits 0-3) and selection technique (bits 5-7) for a display that can't
+        // underscore a mnemonic, and one that can: numeric for single choice, as the IBM i does.
+        var indicators = kind switch { SelectionKind.Single => 0x80, SelectionKind.Multiple => 0x00, _ => 0x30 };
+        var technique = single ? (digits == 2 ? 0x05 : 0x04) : mnemonics ? 0x02 : 0x07;
+        var underscored = single || !mnemonics ? technique : 0x01;
+        byte[] major =
+        [
+            // Auto-enter on selection (bits 4-5 B'01'), auto-select (bit 6).
+            (byte)((field.AutoEnter ? 0x04 : 0) | (field.AutoSelect ? 0x02 : 0)),
+            // A blank after the number's separator, an asterisk on an unavailable choice on a monochrome display, *RSTCSR.
+            (byte)(0x60 | (field.ChoiceRestrictCursor ? 0x04 : 0)),
+            0x00,
+            (byte)(kind switch { SelectionKind.Single => 0x11, SelectionKind.Multiple => 0x12, _ => 0x41 }),
+            // A GUI display's: radio buttons, check boxes or push buttons, with the mnemonic underscored.
+            (byte)((kind == SelectionKind.PushButtons ? 0x20 : 0x00) | (mnemonics ? 0x01 : 0x07)),
+            (byte)(indicators | underscored),
+            (byte)(indicators | technique),
+            0x00, 0x00,
+            (byte)textSize, (byte)rows, (byte)columns, (byte)field.ChoiceGutter,
+            // The numeric separator and the country's selection character: the display's (. and /).
+            0x00, 0x00, 0x00,
+        ];
+        var minors = new List<byte[]> { Minor(0x01, Presentation) };
+        foreach (var (choice, selected, unavailable) in choices)
+        {
+            var aid = kind == SelectionKind.PushButtons ? choice.Aid : null;
+            var flags = (unavailable ? 0x80 : selected ? 0x40 : 0) | (choice.Mnemonic is null ? 0 : 0x08) | (aid is null ? 0 : 0x04) | (single ? digits : 0);
+            // For every display without GUI-like characters (bits 0-2).
+            List<byte> data = [(byte)flags, 0x00, 0xe0];
+            if (choice.Mnemonic is int mnemonic) data.Add((byte)mnemonic);
+            if (aid is int key) data.Add((byte)key);
+            if (single) data.AddRange(Text(choice.Number.ToString(CultureInfo.InvariantCulture).PadLeft(digits)));
+            data.AddRange(Text(choice.Text));
+            minors.Add(Minor(0x10, [.. data]));
+        }
+        var orders = Join(Sba(row, address), Wdsf(0x50, [major, .. minors]));
+        // The display sends the field's data after the address of its first choice's text.
+        inputs.Add(new InputField(row, address + 1, field.Name, null, subfile, number, _ => orders));
+        _targets.Add(new Target(row, address + 1, field, subfile, number, recordName, Structured: true));
+        return (row, address + 1);
+    }
+
+    /// <summary>A single choice field or push buttons on a display without the enhanced interface: a field for the choice's number, then the choices.</summary>
+    private (int Row, int Column)? PlainSingleChoice(DisplayField field, string recordName, int row, int column, int lastRow, int lastColumn,
+        Func<DisplayField, object> value, List<(SelectionChoice Choice, bool Selected, bool Unavailable)> choices, int columns,
+        string? subfile, int number, ScreenImage image, bool input, List<InputField> inputs)
+    {
+        var digits = choices.Any(c => c.Choice.Number > 9) ? 2 : 1;
+        var keys = field.Selection == SelectionKind.PushButtons && choices.All(c => c.Choice.Aid is not null);
+        var labels = choices.Select(c => field.Selection == SelectionKind.PushButtons && c.Choice.Aid is int aid
+            ? $"{KeyName(aid)}={c.Choice.Text}"
+            : $"{c.Choice.Number.ToString(CultureInfo.InvariantCulture).PadLeft(digits)}. {c.Choice.Text}").ToList();
+        (int Row, int Column)? at = null;
+        var start = column;
+        if (!keys && column > 1)
+        {
+            var chosen = (int)Values.ToDecimal(value(field));
+            var shown = chosen > 0 ? chosen.ToString(CultureInfo.InvariantCulture).PadLeft(digits) : new string(' ', digits);
+            var attribute = input ? Attribute([], null, true) : Normal;
+            image.Put(row, column - 1, attribute);
+            image.Put(row, column, Text(shown), lastColumn);
+            image.Put(row, column + digits, Normal);
+            if (input)
+            {
+                inputs.Add(new InputField(row, column, field.Name, field.CursorNext, subfile, number,
+                    _ => Join(Sba(row, column - 1), Sf(0x4300, attribute, digits), Text(shown))));
+                _targets.Add(new Target(row, column, field, subfile, number, recordName));
+                at = (row, column);
+            }
+            start = column + digits + 2;
+        }
+        Labels(labels, choices.Select(c => c.Unavailable).ToList(), row, start, lastRow, lastColumn, columns, field.ChoiceGutter, image);
+        return at;
+    }
+
+    /// <summary>A multiple choice field on a display without the enhanced interface: a field before each choice, where anything but a blank chooses it.</summary>
+    private (int Row, int Column)? PlainMultipleChoice(DisplayField field, string recordName, int row, int column, int lastRow, int lastColumn,
+        List<(SelectionChoice Choice, bool Selected, bool Unavailable)> choices, int columns,
+        string? subfile, int number, ScreenImage image, bool input, List<InputField> inputs)
+    {
+        (int Row, int Column)? at = null;
+        var step = choices.Max(c => c.Choice.Text.Length) + 3 + field.ChoiceGutter;
+        for (var i = 0; i < choices.Count; i++)
+        {
+            var (choice, selected, unavailable) = choices[i];
+            var (line, x) = (row + i / columns, column + i % columns * step);
+            if (line > lastRow || x < 2 || x + 2 > lastColumn) continue;
+            var takes = input && !unavailable;
+            var attribute = takes ? Attribute([], null, true) : Normal;
+            var mark = selected ? "/" : " ";
+            image.Put(line, x - 1, attribute);
+            image.Put(line, x, Text(mark), lastColumn);
+            image.Put(line, x + 1, unavailable ? (byte)0x3a : Normal);
+            image.Put(line, x + 2, Text(choice.Text), lastColumn);
+            if (unavailable && x + 2 + choice.Text.Length <= lastColumn) image.Put(line, x + 2 + choice.Text.Length, Normal);
+            if (!takes) continue;
+            var part = i + 1;
+            inputs.Add(new InputField(line, x, null, null, subfile, number, _ => Join(Sba(line, x - 1), Sf(0x4000, attribute, 1), Text(mark))));
+            _targets.Add(new Target(line, x, field, subfile, number, recordName, Part: part));
+            at ??= (line, x);
+        }
+        return at;
+    }
+
+    /// <summary>Choices' labels in columns, a row at a time; unavailable ones in blue.</summary>
+    private static void Labels(List<string> labels, List<bool> unavailable, int row, int start, int lastRow, int lastColumn, int columns, int gutter, ScreenImage image)
+    {
+        var step = labels.Max(l => l.Length) + 1 + gutter;
+        for (var i = 0; i < labels.Count; i++)
+        {
+            var (line, x) = (row + i / columns, start + i % columns * step);
+            if (line > lastRow || x < 2 || x > lastColumn) continue;
+            if (!image.IsWritten(line, x - 1) || unavailable[i]) image.Put(line, x - 1, unavailable[i] ? (byte)0x3a : Normal);
+            image.Put(line, x, Text(labels[i]), lastColumn);
+            if (unavailable[i] && x + labels[i].Length <= lastColumn) image.Put(line, x + labels[i].Length, Normal);
+        }
+    }
+
+    /// <summary>F1 to F24 for a function key's AID byte.</summary>
+    private static string KeyName(int aid) => $"F{(aid >= 0xb1 ? aid - 0xb0 + 12 : aid - 0x30)}";
 
     /// <summary>MSGID or MSGCON: the message's text, as long as the field; null for a field without.</summary>
     private string? MessageOf(DisplayField field, Func<DisplayField, object> value)

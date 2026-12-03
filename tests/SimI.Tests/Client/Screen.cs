@@ -130,6 +130,7 @@ public sealed record ErrorState(ErrorKind Kind, int Code, bool Help);
 /// <param name="ErrorRow">Where error messages go. It can be one row below the screen (a separate message line).</param>
 /// <param name="MessageLine">The separate message line, when the error row is below the screen.</param>
 /// <param name="PendingRead">A READ command waiting for the user to press an AID key, if any.</param>
+/// <param name="Windows">Windows the host made with CREATE WINDOW (the enhanced interface), oldest first.</param>
 public sealed record ScreenSnapshot(
     int Rows,
     int Columns,
@@ -146,7 +147,8 @@ public sealed record ScreenSnapshot(
     bool MessageWaiting,
     int ErrorRow,
     byte[]? MessageLine,
-    int? PendingRead)
+    int? PendingRead,
+    IReadOnlyList<SnapshotWindow> Windows)
 {
     public bool Equals(ScreenSnapshot? other) =>
         other is not null
@@ -167,7 +169,8 @@ public sealed record ScreenSnapshot(
         && (MessageLine is null
             ? other.MessageLine is null
             : other.MessageLine is not null && MessageLine.AsSpan().SequenceEqual(other.MessageLine))
-        && PendingRead == other.PendingRead;
+        && PendingRead == other.PendingRead
+        && Windows.SequenceEqual(other.Windows);
 
     public override int GetHashCode() => HashCode.Combine(Rows, Columns, Cursor, Keyboard, ErrorRow, PendingRead);
 }
@@ -182,6 +185,18 @@ public sealed class FieldEntry
     public int Ffw { get; set; }
     public List<int> Fcws { get; set; } = [];
     public int Attribute { get; set; }
+
+    /// <summary>
+    /// A selection field (DEFINE SELECTION FIELD). Its choices are drawn in the buffer; Start
+    /// is one past its address, as READ MDT names it, and Length is 0.
+    /// </summary>
+    public SelectionField? Selection { get; set; }
+
+    /// <summary>A scroll bar field (DEFINE SCROLL BAR FIELD): a bypass entry with 4 bytes of inbound data.</summary>
+    public ScrollBarField? ScrollBar { get; set; }
+
+    /// <summary>A plain entry or output field, not a selection field or scroll bar.</summary>
+    public bool IsEntry => Selection is null && ScrollBar is null;
 }
 
 /// <summary>An unlock the host asked for during an error.</summary>
@@ -243,6 +258,12 @@ public sealed class Screen
 
     public List<Key> TypeAhead { get; set; } = [];
 
+    /// <summary>Windows made with CREATE WINDOW, oldest first. Their borders are in the buffer.</summary>
+    public List<WindowEntry> Windows { get; set; } = [];
+
+    /// <summary>The window the cursor keys are kept inside, if its CREATE WINDOW asked for that.</summary>
+    public WindowEntry? RestrictedWindow { get; set; }
+
     public int Size => Rows * Columns;
 
     public KeyboardState KeyboardState =>
@@ -269,6 +290,8 @@ public sealed class Screen
         DeferredUnlock = null;
         SavedErrorLine = null;
         InsertMode = false;
+        Windows = [];
+        RestrictedWindow = null;
     }
 
     /// <summary>
@@ -312,10 +335,12 @@ public sealed class Screen
         var resetAll = mode is 3 or 7;
         var nullModified = mode is 4 or 6;
         var nullAll = mode is 5 or 7;
+        // A continued entry field is nulled whole when any of its segments was modified (15-25).
+        var modified = Fields.Where(f => Segments(f).Any(s => (s.Ffw & FieldFormat.FfwModified) != 0)).ToHashSet();
         foreach (var field in Fields)
         {
             var bypass = (field.Ffw & FieldFormat.FfwBypass) != 0;
-            if (!bypass && (nullAll || (nullModified && (field.Ffw & FieldFormat.FfwModified) != 0)))
+            if (!bypass && (nullAll || (nullModified && modified.Contains(field))))
             {
                 JsArrays.Fill(Buffer, 0, field.Start, field.Start + field.Length);
             }
@@ -347,6 +372,11 @@ public sealed class Screen
         KeyboardLocked = false;
         HeldAid = null;
         if (moveCursor) Cursor = HomePosition();
+        foreach (var field in Fields.Select(f => f.Selection).OfType<SelectionField>().Where(f => f.ClearOnUnlock))
+        {
+            foreach (var choice in field.Choices.Where(c => c.State == Choice.Selected)) choice.State = Choice.Available;
+            field.Dirty = true;
+        }
     }
 
     /// <summary>SOH: clears the format table, then keeps the header (PF masks) and the error row.</summary>
@@ -390,24 +420,85 @@ public sealed class Screen
         {
             return (NegativeResponse.FieldPastEnd, $"field at {Describe(start)} with length {length} runs off the screen");
         }
-        var entry = new FieldEntry { Start = start, Length = length, Ffw = formatWord, Fcws = fcws, Attribute = attribute };
-        // Kept sorted by start; starts are unique, so the order is the same as a stable sort.
-        var at = Fields.FindIndex(f => f.Start > start);
-        Fields.Insert(at < 0 ? Fields.Count : at, entry);
+        InsertField(new FieldEntry { Start = start, Length = length, Ffw = formatWord, Fcws = fcws, Attribute = attribute });
         // A new input field also gets an ending attribute after its last position.
         var end = start + length;
-        if (end < Size) Buffer[end] = Display.NormalAttribute;
+        // Except where it lands exactly on a window's right border attribute (15-39).
+        if (end < Size && !IsRightBorderAttribute(end)) Buffer[end] = Display.NormalAttribute;
         return null;
+    }
+
+    /// <summary>Adds a format table entry, kept sorted by start; starts are unique, so this is a stable sort.</summary>
+    public void InsertField(FieldEntry entry)
+    {
+        var at = Fields.FindIndex(f => f.Start > entry.Start);
+        Fields.Insert(at < 0 ? Fields.Count : at, entry);
+    }
+
+    /// <summary>
+    /// True at the first attribute of the right border of the last window made, on its inside
+    /// rows. The 5494 doesn't write an ending attribute that lands exactly there, so a field
+    /// that fills the window to its edge leaves the border's colour alone (15-39).
+    /// </summary>
+    public bool IsRightBorderAttribute(int index)
+    {
+        if (Windows.Count == 0 || index < 0) return false;
+        var window = Windows[^1];
+        var top = window.Address / Columns;
+        var row = index / Columns;
+        return index % Columns == window.Address % Columns + window.Width + 3 && row > top && row <= top + window.Depth;
     }
 
     /// <summary>The field whose data positions include `index`, if any.</summary>
     public FieldEntry? FieldAt(int index) => Fields.Find(f => index >= f.Start && index < f.Start + f.Length);
 
+    /// <summary>
+    /// Which segment of a continued entry field this is (15-24): 1 the first, 2 the last, 3
+    /// one in the middle; 0 for a field that isn't continued.
+    /// </summary>
+    public static int ContinuedPart(FieldEntry field)
+    {
+        foreach (var fcw in field.Fcws)
+        {
+            if (fcw >= 0x8601 && fcw <= 0x8603) return fcw & 0x03;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// The segments of the continued entry field `field` belongs to, first to last, or just
+    /// `field`. Segments follow each other in the format table, from a first to a last.
+    /// </summary>
+    public List<FieldEntry> Segments(FieldEntry field)
+    {
+        if (ContinuedPart(field) == 0) return [field];
+        var index = Fields.IndexOf(field);
+        if (index < 0) return [field];
+        var first = index;
+        while (ContinuedPart(Fields[first]) != 1 && first > 0 && ContinuedPart(Fields[first - 1]) is 1 or 3) first--;
+        if (ContinuedPart(Fields[first]) != 1) return [field];
+        var last = first;
+        while (ContinuedPart(Fields[last]) != 2 && last + 1 < Fields.Count && ContinuedPart(Fields[last + 1]) is 2 or 3) last++;
+        if (index > last) return [field];
+        return Fields.GetRange(first, last - first + 1);
+    }
+
+    /// <summary>Where the cursor goes on entering a field: its first position, or a selection field's first choice.</summary>
+    public int EntryPosition(FieldEntry field)
+    {
+        if (field.Selection is { } selection)
+        {
+            return selection.Choices.Find(c => c.AcceptsCursor)?.CursorIndex ?? field.Start;
+        }
+        return field.Start;
+    }
+
     /// <summary>Where the cursor goes when the keyboard unlocks: IC address, first input field, or home.</summary>
     public int HomePosition()
     {
         if (InsertCursor is int insertCursor) return insertCursor;
-        return Fields.Find(f => (f.Ffw & FieldFormat.FfwBypass) == 0)?.Start ?? 0;
+        var first = Fields.Find(f => (f.Ffw & FieldFormat.FfwBypass) == 0 && f.ScrollBar is null);
+        return first is null ? 0 : EntryPosition(first);
     }
 
     /// <summary>The error line's contents: a screen row, or the separate message line.</summary>
@@ -442,12 +533,15 @@ public sealed class Screen
     {
         Position PositionOf(int index) => new(index / Columns + 1, index % Columns + 1);
         var keyboard = KeyboardState;
+        var buffer = (byte[])Buffer.Clone();
+        Highlight(buffer);
         return new ScreenSnapshot(
             Rows: Rows,
             Columns: Columns,
-            Buffer: (byte[])Buffer.Clone(),
-            Attributes: Display.AttributesInEffect(Buffer),
+            Buffer: buffer,
+            Attributes: Display.AttributesInEffect(buffer),
             Fields: Fields
+                .Where(f => f.IsEntry)
                 .Select(f =>
                 {
                     var p = PositionOf(f.Start);
@@ -464,7 +558,36 @@ public sealed class Screen
             MessageWaiting: MessageWaiting,
             ErrorRow: ErrorRow,
             MessageLine: ErrorRow > Rows ? (byte[])MessageLine.Clone() : null,
-            PendingRead: PendingRead);
+            PendingRead: PendingRead,
+            Windows: Windows.Select(w => Enhanced.Describe(this, w)).ToArray());
+    }
+
+    /// <summary>
+    /// A highlighted entry field (FCW X'89nn', 15-31): while the cursor is in it, its leading
+    /// attribute shows as the one the FCW gives, on every segment of a continued field. Only
+    /// the snapshot changes: READ SCREEN and saved screens keep the field's own attribute.
+    /// A nondisplay field stays hidden.
+    /// </summary>
+    private void Highlight(byte[] buffer)
+    {
+        if (FieldAt(Cursor) is not { } at) return;
+        var segments = Segments(at);
+        var first = segments[0];
+        if ((first.Ffw & FieldFormat.FfwBypass) != 0 || Display.IsNondisplay(first.Attribute)) return;
+        foreach (var fcw in first.Fcws)
+        {
+            if (fcw >> 8 != 0x89) continue;
+            var which = (fcw >> 6) & 0x03;
+            // B'01' is for monochrome displays only, and B'11' is reserved: this is a colour display.
+            if (which is 1 or 3) continue;
+            var attribute = (byte)(0x20 | (fcw & 0x1f));
+            foreach (var segment in segments)
+            {
+                var lead = segment.Start - 1;
+                if (lead >= 0 && Display.IsAttribute(buffer[lead])) buffer[lead] = attribute;
+            }
+            return;
+        }
     }
 }
 

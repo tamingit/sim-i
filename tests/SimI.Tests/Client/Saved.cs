@@ -12,8 +12,13 @@
 //   messageLine(columns) | buffer(rows x columns)
 //   fieldCount(2), then per field: start(2) length(2) ffw(2) attribute fcwCount fcws(2 each)
 //
-// The layout is byte-for-byte the TS engine's, so data saved by either can be restored by
-// the other.
+// Version 2, written only when the screen has enhanced interface constructs: version 1's
+// layout, then
+//   windowCount, then per window: address(2) definitionLength(2) definition
+//   per field, in the order above: kind (0 entry, 1 selection field, 2 scroll bar), and for
+//   1 and 2: address(2) definitionLength(2) definition; for 1 also choiceCount, each
+//   choice's state, flags (bit 0: numeric indicator cleared) and pendingDigit (0 none)
+// A definition is the structured field after its class and type, parsed again on restore.
 
 namespace SimI.Tests.Client;
 
@@ -34,12 +39,15 @@ public sealed record SavedScreen(
     byte[] Header,
     byte[] MessageLine,
     byte[] Buffer,
-    List<FieldEntry> Fields);
+    List<FieldEntry> Fields,
+    List<WindowEntry> Windows,
+    int BufferOffset);
 
 public static class SavedScreens
 {
     private static readonly byte[] Magic = [0x47, 0x48];
     private const int Version = 1;
+    private const int EnhancedVersion = 2;
     private const int None = 0xffff;
 
     private static class Flag
@@ -53,7 +61,8 @@ public static class SavedScreens
 
     public static byte[] Encode(Screen screen)
     {
-        var output = new List<byte> { Magic[0], Magic[1], Version, (byte)screen.Rows, (byte)screen.Columns };
+        var enhanced = screen.Windows.Count > 0 || screen.Fields.Any(f => !f.IsEntry);
+        var output = new List<byte> { Magic[0], Magic[1], (byte)(enhanced ? EnhancedVersion : Version), (byte)screen.Rows, (byte)screen.Columns };
         void U16(int n)
         {
             output.Add((byte)(n >> 8));
@@ -95,6 +104,36 @@ public static class SavedScreens
             output.Add((byte)f.Fcws.Count);
             foreach (var fcw in f.Fcws) U16(fcw);
         }
+        if (!enhanced) return output.ToArray();
+        void Definition(int address, byte[] definition)
+        {
+            U16(address);
+            U16(definition.Length);
+            output.AddRange(definition);
+        }
+        output.Add((byte)screen.Windows.Count);
+        foreach (var w in screen.Windows) Definition(w.Address, w.Definition);
+        foreach (var f in screen.Fields)
+        {
+            if (f.Selection is { } selection)
+            {
+                output.Add(1);
+                Definition(selection.Address, selection.Definition);
+                output.Add((byte)selection.Choices.Count);
+                foreach (var c in selection.Choices) output.Add((byte)c.State);
+                output.Add((byte)(selection.NumericCleared ? 1 : 0));
+                output.Add(selection.PendingDigit ?? 0);
+            }
+            else if (f.ScrollBar is { } bar)
+            {
+                output.Add(2);
+                Definition(bar.Address, bar.Definition);
+            }
+            else
+            {
+                output.Add(0);
+            }
+        }
         return output.ToArray();
     }
 
@@ -134,7 +173,7 @@ public static class SavedScreens
             if (bytes.Length < 2 || bytes[0] != Magic[0] || bytes[1] != Magic[1]) return Fail("it was not saved by this client");
             offset = 2;
             var version = U8();
-            if (version != Version) return Fail($"version {version} is not known");
+            if (version != Version && version != EnhancedVersion) return Fail($"version {version} is not known");
             var rows = U8();
             var columns = U8();
             if (!((rows == 24 && columns == 80) || (rows == 27 && columns == 132)))
@@ -157,6 +196,7 @@ public static class SavedScreens
             var savedErrorLine = savedLength != 0 ? Take(savedLength) : null;
             var header = Take(U8());
             var messageLine = Take(columns);
+            var bufferOffset = offset;
             var buffer = Take(size);
             var fields = new List<FieldEntry>();
             for (var count = U16(); count > 0; count--)
@@ -169,6 +209,61 @@ public static class SavedScreens
                 for (var n = U8(); n > 0; n--) fcws.Add(U16());
                 if (start + length > size) return Fail("a field runs off the screen");
                 fields.Add(new FieldEntry { Start = start, Length = length, Ffw = ffw, Fcws = fcws, Attribute = attribute });
+            }
+            var windows = new List<WindowEntry>();
+            if (version == EnhancedVersion)
+            {
+                (int Address, byte[] Definition) Definition()
+                {
+                    var address = U16();
+                    return (address, Take(U16()));
+                }
+                try
+                {
+                    for (var count = U8(); count > 0; count--)
+                    {
+                        var (address, definition) = Definition();
+                        windows.Add(Enhanced.ParseWindow(address, definition));
+                    }
+                    foreach (var field in fields)
+                    {
+                        switch (U8())
+                        {
+                            case 0:
+                                break;
+                            case 1:
+                            {
+                                var (address, definition) = Definition();
+                                var selection = Enhanced.ParseSelectionField(address, definition)
+                                    ?? throw new StreamError(0, "a selection field for a display with a mouse");
+                                Enhanced.Layout(columns, selection);
+                                var choices = U8();
+                                for (var i = 0; i < choices; i++)
+                                {
+                                    var state = U8();
+                                    if (i < selection.Choices.Count) selection.Choices[i].State = state;
+                                }
+                                selection.NumericCleared = (U8() & 0x01) != 0;
+                                var pending = U8();
+                                selection.PendingDigit = pending != 0 ? (byte)pending : null;
+                                field.Selection = selection;
+                                break;
+                            }
+                            case 2:
+                            {
+                                var (address, definition) = Definition();
+                                field.ScrollBar = Enhanced.ParseScrollBar(address, definition);
+                                break;
+                            }
+                            default:
+                                return Fail("a field kind is not known");
+                        }
+                    }
+                }
+                catch (StreamError invalid)
+                {
+                    return Fail($"a window, selection field or scroll bar is not valid: {invalid.Message}");
+                }
             }
             if (offset != bytes.Length) return Fail("it has extra bytes");
             if (cursor >= size || (insertCursor != None && insertCursor >= size))
@@ -194,7 +289,9 @@ public static class SavedScreens
                 Header: header,
                 MessageLine: messageLine,
                 Buffer: buffer,
-                Fields: fields);
+                Fields: fields,
+                Windows: windows,
+                BufferOffset: bufferOffset);
             return (saved, "");
         }
         catch (Truncated truncated)
@@ -211,8 +308,20 @@ public static class SavedScreens
         screen.Buffer = (byte[])saved.Buffer.Clone();
         screen.MessageLine = (byte[])saved.MessageLine.Clone();
         screen.Fields = saved.Fields
-            .Select(f => new FieldEntry { Start = f.Start, Length = f.Length, Ffw = f.Ffw, Fcws = [.. f.Fcws], Attribute = f.Attribute })
+            .Select(f => new FieldEntry
+            {
+                Start = f.Start,
+                Length = f.Length,
+                Ffw = f.Ffw,
+                Fcws = [.. f.Fcws],
+                Attribute = f.Attribute,
+                Selection = f.Selection,
+                ScrollBar = f.ScrollBar,
+            })
             .ToList();
+        screen.Windows = [.. saved.Windows];
+        // A restore lifts any restriction of the cursor to a window (15-36).
+        screen.RestrictedWindow = null;
         screen.Header = (byte[])saved.Header.Clone();
         screen.Address = 0;
         screen.Cursor = saved.Cursor;
@@ -243,8 +352,7 @@ public static class SavedScreens
         if (saved is null) return new byte[bytes.Length];
         var buffer = BlankSensitive(saved.Buffer, saved.Fields, blank);
         var output = (byte[])bytes.Clone();
-        // The buffer is the last block before the field list.
-        buffer.CopyTo(output, bytes.Length - FieldListLength(saved.Fields) - buffer.Length);
+        buffer.CopyTo(output, saved.BufferOffset);
         return output;
     }
 
@@ -262,5 +370,4 @@ public static class SavedScreens
         return output;
     }
 
-    private static int FieldListLength(List<FieldEntry> fields) => 2 + fields.Sum(f => 8 + 2 * f.Fcws.Count);
 }
