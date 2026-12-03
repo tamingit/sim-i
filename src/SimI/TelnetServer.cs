@@ -1,4 +1,5 @@
 // Sim i, a development and test emulator for IBM i code (TN5250E host). It negotiates, answers with a Startup Response Record,
+// signs on automatically with the user and password the client sends (RFC 4777: plain, DES or SHA-1),
 // shows a sign-on screen (checking the system's Users), a Change Password screen for an expired
 // password, and a main menu, and records what the client sends. Placeholder text only. It never
 // logs or exposes a nondisplay field's contents.
@@ -124,6 +125,22 @@ public sealed class TelnetServer : IAsyncDisposable
 
     /// <summary>The user profiles the sign-on screen checks.</summary>
     public Users Users => _users;
+
+    /// <summary>
+    /// Makes each connection's server seed for automatic sign-on (IBMRSEED). Random unless a test fixes it.
+    /// It goes unescaped in the name the server asks for, so no byte is VAR, VALUE, ESC or USERVAR (0 to 3).
+    /// </summary>
+    internal Func<byte[]> ServerSeeds { get; set; } = NewServerSeed;
+
+    private static byte[] NewServerSeed()
+    {
+        var seed = System.Security.Cryptography.RandomNumberGenerator.GetBytes(8);
+        for (var i = 0; i < seed.Length; i++)
+        {
+            while (seed[i] <= 3) seed[i] = System.Security.Cryptography.RandomNumberGenerator.GetBytes(1)[0];
+        }
+        return seed;
+    }
 
     /// <summary>The source members, programs and tables its sessions work on.</summary>
     public Machine Machine => _machine;
@@ -352,6 +369,11 @@ public sealed class TelnetServer : IAsyncDisposable
     {
         var decoder = new TelnetDecoder();
         string? requested = null;
+        // The client's NEW-ENVIRON variables, for automatic sign-on once the device is started.
+        List<(string Kind, string Name, byte[]? Value)> variables = [];
+        var serverSeed = ServerSeeds();
+        // A user signed on automatically, waiting for the reply to the 5250 QUERY before the menu or program is shown.
+        string? pendingSignOn = null;
         var environment = false;
         var terminalType = false;
         var environmentRequested = false;
@@ -401,6 +423,22 @@ public sealed class TelnetServer : IAsyncDisposable
 
         // Set when the initial program of a profile with INLMNU(*SIGNOFF) has ended: the session closes, as SIGNOFF closes it.
         var signedOff = false;
+
+        // What follows an automatic sign-on: the initial program or the main menu. False when the session ends.
+        async Task<bool> AfterAutomaticSignOnAsync(string user)
+        {
+            session.User = user;
+            var (next, message) = SignedOn(session, null);
+            if (next is null) return false;
+            screen = next.Value;
+            if (session.Job is not null)
+            {
+                await PumpAsync();
+                return !signedOff;
+            }
+            await SendAsync(Show(screen, message, session), $"screen {screen}");
+            return true;
+        }
 
         // Shows what a running program sends until it waits for the user (true) or has ended (false).
         async Task<bool> PumpAsync()
@@ -524,8 +562,11 @@ public sealed class TelnetServer : IAsyncDisposable
                         if (n.Option == TelnetOption.NewEnviron && !environmentRequested)
                         {
                             environmentRequested = true;
-                            // SEND VAR USERVAR: every variable the client has.
-                            await SendAsync(Telnet.EncodeSubnegotiation(TelnetOption.NewEnviron, [1, 0, 3]), "SB NEW-ENVIRON SEND VAR USERVAR");
+                            // As an IBM i asks (RFC 4777's bytes): the server seed for automatic sign-on,
+                            // the substitute password, then every variable the client has.
+                            await SendAsync(Telnet.EncodeSubnegotiation(TelnetOption.NewEnviron,
+                                    [1, 3, .. "IBMRSEED"u8, .. serverSeed, 3, .. "IBMSUBSPW"u8, 3, 0]),
+                                "SB NEW-ENVIRON SEND USERVAR IBMRSEED(server seed) USERVAR IBMSUBSPW USERVAR VAR");
                         }
                         if (n.Option == TelnetOption.TerminalType && environment) await TerminalTypeAsync();
                         break;
@@ -570,7 +611,8 @@ public sealed class TelnetServer : IAsyncDisposable
                     case TelnetEvent.Subnegotiation { Option: TelnetOption.NewEnviron } s
                         when s.Data.Length > 0 && s.Data[0] == 0 && !environment:
                         environment = true;
-                        requested = DevName(EnvironmentVariables(s.Data));
+                        variables = EnvironmentVariables(s.Data);
+                        requested = DevName(variables);
                         await TerminalTypeAsync();
                         break;
                     case TelnetEvent.Subnegotiation { Option: TelnetOption.TerminalType } s
@@ -587,6 +629,16 @@ public sealed class TelnetServer : IAsyncDisposable
                         // The QUERY reply: nothing on the screen changes.
                         session.State.Enhanced = enhanced;
                         Log($"#{id} 5250 query reply: {(enhanced ? "enhanced interface" : "no enhanced interface")}");
+                        if (pendingSignOn is { } signingOn)
+                        {
+                            pendingSignOn = null;
+                            if (!await AfterAutomaticSignOnAsync(signingOn)) return device;
+                        }
+                        break;
+                    case TelnetEvent.Record when started && pendingSignOn is { } unanswered:
+                        // A client that doesn't answer the QUERY: its first record (on a blank screen) is dropped.
+                        pendingSignOn = null;
+                        if (!await AfterAutomaticSignOnAsync(unanswered)) return device;
                         break;
                     case TelnetEvent.Record r when started && session.Job is { } running:
                         // The program is waiting on this screen: the input is its own.
@@ -639,10 +691,17 @@ public sealed class TelnetServer : IAsyncDisposable
                 Log($"#{id} session started on {device}");
                 // 3477 and 3180 displays show 27 x 132 as well as 24 x 80.
                 session.State = new JobState(device!, terminal is not null && (terminal.Contains("3477") || terminal.Contains("3180")));
-                await SendAsync(StartupRecord("I902", device!), "startup response I902");
+                // Device errors come before sign-on errors (RFC 4777): only a started device signs on.
+                var automatic = AutomaticSignOn(id, variables, serverSeed);
+                // The record reports a refused sign-on only to a client that asked for it (IBMSENDCONFREC).
+                var code = automatic is { User: null } refused && VariableText(variables, "IBMSENDCONFREC")?.Trim().ToUpperInvariant() == "YES"
+                    ? refused.Code : "I902";
+                await SendAsync(StartupRecord(code, device!), $"startup response {code}");
                 // As the IBM i does: a 5250 QUERY, whose reply says whether the display has the enhanced interface.
                 await SendAsync(HostRecord(0x03, Query), "5250 query");
-                await SendAsync(Show(Screen.SignOn, null, session), $"screen {Screen.SignOn}");
+                // A signed-on user's menu or program waits for the reply, which says how to draw it.
+                if (automatic is { User: { } user }) pendingSignOn = user;
+                else await SendAsync(Show(Screen.SignOn, automatic?.Message, session), $"screen {Screen.SignOn}");
             }
         }
         }
@@ -675,7 +734,7 @@ public sealed class TelnetServer : IAsyncDisposable
         {
             var variables = EnvironmentVariables(s.Data).Select(v =>
                 v.Value is null ? $"{v.Kind} {v.Name}"
-                : TraceableVariables.Contains(v.Name) ? $"{v.Kind} {v.Name}={v.Value}"
+                : TraceableVariables.Contains(v.Name) ? $"{v.Kind} {v.Name}={Ascii(v.Value)}"
                 : $"{v.Kind} {v.Name}=({v.Value.Length} characters, not shown)");
             return $"SB NEW-ENVIRON{verb} {string.Join(", ", variables)}".TrimEnd();
         }
@@ -684,7 +743,7 @@ public sealed class TelnetServer : IAsyncDisposable
 
     private static readonly HashSet<string> TraceableVariables =
         ["DEVNAME", "KBDTYPE", "CODEPAGE", "CHARSET", "USER", "IBMFONT", "IBMTRANSFORM", "IBMMFRTYPMDL",
-         "IBMMSGQNAME", "IBMMSGQLIB", "IBMASSOCPRT", "IBMPAGESIZE", "IBMWIDTH"];
+         "IBMMSGQNAME", "IBMMSGQLIB", "IBMASSOCPRT", "IBMPAGESIZE", "IBMWIDTH", "IBMSENDCONFREC"];
 
     private string NextDefaultDevice()
     {
@@ -696,12 +755,12 @@ public sealed class TelnetServer : IAsyncDisposable
     }
 
     /// <summary>
-    /// The variables of a NEW-ENVIRON IS or INFO (RFC 1572): VAR or USERVAR, name, and value (null
-    /// when none was given). ESC (2) quotes the next byte.
+    /// The variables of a NEW-ENVIRON IS or INFO (RFC 1572): VAR or USERVAR, name, and value as sent
+    /// (null when none was given; a seed or substitute password is binary). ESC (2) quotes the next byte.
     /// </summary>
-    private static List<(string Kind, string Name, string? Value)> EnvironmentVariables(byte[] data)
+    private static List<(string Kind, string Name, byte[]? Value)> EnvironmentVariables(byte[] data)
     {
-        var variables = new List<(string Kind, string Name, string? Value)>();
+        var variables = new List<(string Kind, string Name, byte[]? Value)>();
         var name = new List<byte>();
         var value = new List<byte>();
         string? kind = null;
@@ -710,8 +769,7 @@ public sealed class TelnetServer : IAsyncDisposable
         {
             if (kind is not null)
             {
-                variables.Add((kind, System.Text.Encoding.ASCII.GetString([.. name]),
-                    inValue ? System.Text.Encoding.ASCII.GetString([.. value]) : null));
+                variables.Add((kind, System.Text.Encoding.ASCII.GetString([.. name]), inValue ? [.. value] : null));
             }
             name.Clear();
             value.Clear();
@@ -743,9 +801,75 @@ public sealed class TelnetServer : IAsyncDisposable
         return variables;
     }
 
+    private static string Ascii(byte[] value) => System.Text.Encoding.ASCII.GetString(value);
+
+    /// <summary>A variable's value, as sent (the first, when the client sent it twice), or null.</summary>
+    private static byte[]? Value(List<(string Kind, string Name, byte[]? Value)> variables, string name) =>
+        variables.FirstOrDefault(v => v.Name == name && v.Value is not null).Value;
+
+    /// <summary>A variable's value as text, or null.</summary>
+    private static string? VariableText(List<(string Kind, string Name, byte[]? Value)> variables, string name) =>
+        Value(variables, name) is { } value ? Ascii(value) : null;
+
     /// <summary>The device name the client asks for (DEVNAME), or null.</summary>
-    private static string? DevName(List<(string Kind, string Name, string? Value)> variables) =>
-        variables.FirstOrDefault(v => v.Name == "DEVNAME" && !string.IsNullOrEmpty(v.Value)).Value;
+    private static string? DevName(List<(string Kind, string Name, byte[]? Value)> variables) =>
+        VariableText(variables, "DEVNAME") is { Length: > 0 } name ? name : null;
+
+    /// <summary>
+    /// An automatic sign-on (RFC 4777 section 5) with the client's USER and IBMSUBSPW, or null when it
+    /// sent no password. The password is plain text when the client's seed (IBMRSEED) is empty or zeros,
+    /// otherwise a substitute made with both seeds: DES at password levels 0 and 1, SHA-1 at 2 and 3,
+    /// as the host servers check it. A user it signs on has <c>User</c> set; one refused gets the
+    /// RFC's code and the message the sign-on screen shows with it. It never logs a password.
+    /// </summary>
+    private (string Code, string? User, string? Message)? AutomaticSignOn(
+        int id, List<(string Kind, string Name, byte[]? Value)> variables, byte[] serverSeed)
+    {
+        var sent = Value(variables, "IBMSUBSPW");
+        if (sent is null) return null;
+        var user = (VariableText(variables, "USER") ?? "").Trim().ToUpperInvariant();
+        var clientSeed = Value(variables, "IBMRSEED") ?? [];
+        var plain = clientSeed.All(b => b == 0);
+        var level = _users.PasswordLevel;
+        var how = plain ? "plain text password" : level >= 2 ? "SHA-1 password substitute" : "DES password substitute";
+        // The codes are RFC 4777's; the messages the sign-on screen's (CPF1120, CPF1107, CPF1394).
+        (string, string?, string?) Refused(string code, string why, string message)
+        {
+            Log($"#{id} automatic sign-on rejected ({how}): {why}");
+            return (code, null, message);
+        }
+
+        if (user.Length is 0 or > 10) return Refused("0002", "no user", "User required");
+        var profile = _users.Find(user);
+        if (profile is null) return Refused("0002", $"no user {user}", $"User {user} does not exist.");
+        if (profile.Disabled) return Refused("0003", $"{user} is disabled", $"User profile {user} cannot sign on.");
+        if (profile.HasNoPassword) return Refused("0004", $"no password (*NONE) for {user}", "Password not correct for user profile.");
+        bool matches;
+        if (plain)
+        {
+            matches = _users.PasswordMatches(profile, System.Text.Encoding.UTF8.GetString(sent));
+        }
+        else
+        {
+            try
+            {
+                var expected = clientSeed.Length != 8 ? null
+                    : Passwords.Substitute(level, Passwords.Token(level, profile.User, profile.Password), profile.User, clientSeed, serverSeed, 1);
+                matches = expected is not null && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(sent, expected);
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                // DES refuses a weak key: no substitute matches it.
+                matches = false;
+            }
+        }
+        if (!matches) return Refused("0004", $"wrong password for {user}", "Password not correct for user profile.");
+        if (profile.PasswordExpired)
+            return Refused("0005", $"{user}'s password has expired", "Password has expired. Password must be changed to continue sign-on request.");
+        _users.NoteSignOn(profile);
+        Log($"#{id} automatic sign-on by {user} ({how})");
+        return ("I902", profile.User, null);
+    }
 
     /// <summary>The profile whose expired password is being changed, between sign-on and the change.</summary>
     private sealed class SignOnSession

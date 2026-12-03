@@ -17,13 +17,17 @@ public sealed class NegotiationTests
     public async Task ItAsksForOneOptionAtATimeAndForValuesOnlyOnceTheClientAgrees()
     {
         await using var host = await TelnetServer.StartAsync();
+        host.ServerSeeds = () => [0x7d, 0x3e, 0x48, 0x8f, 0x18, 0x08, 0x04, 0x04];
         await using var client = await StrictClient.ConnectAsync(host.Port);
 
         Assert.Equal(Negotiate(NegotiationCommand.Do, TelnetOption.NewEnviron), await client.NextAsync());
         await client.ExpectNothingAsync();
 
         await client.SendAsync(Telnet.EncodeNegotiation(NegotiationCommand.Will, TelnetOption.NewEnviron));
-        Assert.Equal(new TelnetEvent.Subnegotiation(TelnetOption.NewEnviron, [1, 0, 3]), await client.NextAsync());
+        // RFC 4777's bytes: the server seed for automatic sign-on, IBMSUBSPW, then every variable.
+        Assert.Equal(new TelnetEvent.Subnegotiation(TelnetOption.NewEnviron,
+            Convert.FromHexString("010349424D52534545447D3E488F180804040349424D5355425350570300")),
+            await client.NextAsync());
         await client.ExpectNothingAsync();
 
         await client.SendAsync(Telnet.EncodeSubnegotiation(TelnetOption.NewEnviron, [0, 0, .. "DEVNAME"u8, 1, .. "TESTDEV1"u8]));
@@ -75,7 +79,8 @@ public sealed class NegotiationTests
         await client.ExpectNothingAsync();
 
         await client.SendAsync(Telnet.EncodeNegotiation(NegotiationCommand.Will, TelnetOption.NewEnviron));
-        Assert.Equal(new TelnetEvent.Subnegotiation(TelnetOption.NewEnviron, [1, 0, 3]), await client.NextAsync());
+        var send = Assert.IsType<TelnetEvent.Subnegotiation>(await client.NextAsync());
+        Assert.Equal((TelnetOption.NewEnviron, (byte)1), (send.Option, send.Data[0]));
         await client.SendAsync(Telnet.EncodeSubnegotiation(TelnetOption.NewEnviron, [0]));
         Assert.Equal(new TelnetEvent.Subnegotiation(TelnetOption.TerminalType, [1]), await client.NextAsync());
     }
@@ -141,14 +146,14 @@ public sealed class NegotiationTests
     private static TelnetEvent.Negotiate Negotiate(NegotiationCommand command, int option) => new(command, option);
 
     /// <summary>The code and device name of a Startup Response Record.</summary>
-    private static (string Code, string Device) StartupResponse(TelnetEvent e)
+    internal static (string Code, string Device) StartupResponse(TelnetEvent e)
     {
         var data = Assert.IsType<TelnetEvent.Record>(e).Data;
         return (Ebcdic.Decode(data.AsSpan(16, 4)), Ebcdic.Decode(data.AsSpan(28, 10)).TrimEnd());
     }
 
     /// <summary>A raw Telnet client: sends exactly what a test tells it to, and queues what arrives.</summary>
-    private sealed class StrictClient : IAsyncDisposable
+    internal sealed class StrictClient : IAsyncDisposable
     {
         private readonly TcpClient _tcp = new();
         private readonly Channel<TelnetEvent> _events = Channel.CreateUnbounded<TelnetEvent>();
