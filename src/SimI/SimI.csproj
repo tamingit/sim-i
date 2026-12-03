@@ -16,6 +16,8 @@
   <ItemGroup>
     <!-- The source of Sim i's own programs (user maintenance), put in QGPL at start-up. -->
     <EmbeddedResource Include="System\*" LogicalName="System/%(Filename)%(Extension)" />
+    <!-- The prompts (F4) of the commands Sim i runs itself, as command definition (CMD) source. -->
+    <EmbeddedResource Include="Prompts\*" LogicalName="Prompts/%(Filename)%(Extension)" />
     <!-- The web source editor's page. -->
     <EmbeddedResource Include="Web\*" LogicalName="Web/%(Filename)%(Extension)" />
   </ItemGroup>

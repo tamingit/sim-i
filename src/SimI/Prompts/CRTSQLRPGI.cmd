@@ -1,0 +1,5 @@
+             CMD        PROMPT('Create SQL ILE RPG Object')
+             PARM       KWD(OBJ) TYPE(*CHAR) LEN(21) MIN(1) PROMPT('Object') CHOICE('Name, library/name')
+             PARM       KWD(SRCFILE) TYPE(*CHAR) LEN(21) DFT(QRPGLESRC) PROMPT('Source file') CHOICE('Name, library/name')
+             PARM       KWD(SRCMBR) TYPE(*CHAR) LEN(10) DFT(*OBJ) PROMPT('Source member') CHOICE('Name')
+             PARM       KWD(SRCSTMF) TYPE(*CHAR) LEN(100) CASE(*MIXED) PROMPT('Source stream file')

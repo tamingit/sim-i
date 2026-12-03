@@ -7,7 +7,10 @@ internal static class Stream5250
     public const byte Esc = 0x04;
     public const int EnterAid = 0xf1;
     public const int F3Aid = 0x33;
+    public const int F4Aid = 0x34;
+    public const int F5Aid = 0x35;
     public const int F6Aid = 0x36;
+    public const int F9Aid = 0x39;
     public const int F12Aid = 0x3c;
     public const int RollDownAid = 0xf4;
     public const int RollUpAid = 0xf5;

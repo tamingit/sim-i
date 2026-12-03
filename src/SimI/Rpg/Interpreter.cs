@@ -1465,9 +1465,12 @@ internal sealed partial class Interpreter
     }
 
     /// <summary>The program status data structure: the program's name, the last exception's message, the job and the user.</summary>
+    /// <summary>The program status data structure, when the program has one.</summary>
+    private Cell? _psds;
+
     private void FillPsds()
     {
-        if (_program.Main.Locals.OfType<VarDecl>().FirstOrDefault(v => v.Type.Psds) is not { } psds || Find(psds.Name, _main) is not { Type.Kind: RpgKind.Ds } cell) return;
+        if (_psds is not { } cell) return;
         var image = new char[429];
         Array.Fill(image, ' ');
         void Put(int position, string text) => text.CopyTo(0, image, position - 1, Math.Min(text.Length, image.Length - position + 1));
