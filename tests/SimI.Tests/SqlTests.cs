@@ -314,6 +314,28 @@ public class SqlTests
     }
 
     [Fact]
+    public void AnIndexAndAViewTakeTheirSystemNamesAsGenerateSqlWritesThem()
+    {
+        using var machine = Machine.Open();
+        // As ARCAD keeps them: Generate SQL's output for an index and a view with long names.
+        var (_, failures) = machine.RunScript("""
+            CREATE TABLE CHTLIN (HTLNST CHAR(1) NOT NULL, HTQTY DECIMAL(5, 0) NOT NULL);
+            CREATE INDEX CHTLIN_INDEX
+              ON CHTLIN ( HTLNST ASC )
+              ;
+            RENAME INDEX "CHTLIN_INDEX"
+                  TO SYSTEM NAME "CHTLININDX";
+            LABEL ON INDEX CHTLIN_INDEX
+              IS 'Index on Line Type' ;
+            CREATE VIEW CHTLIN_OPEN AS SELECT * FROM CHTLIN WHERE HTLNST = 'O';
+            RENAME VIEW "CHTLIN_OPEN" TO SYSTEM NAME "CHTLINOPEN";
+            """, "PRTUSER", "QGPL");
+        Assert.Empty(failures);
+        Assert.Equal("QGPL", machine.Store.IndexLibrary("CHTLININDX"));
+        Assert.Equal("QGPL", machine.Store.TableLibrary("CHTLINOPEN", null));
+    }
+
+    [Fact]
     public void DynamicSqlIsTranslatedWhenItRuns()
     {
         using var machine = OpenMachine();

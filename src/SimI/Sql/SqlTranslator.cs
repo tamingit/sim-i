@@ -494,11 +494,19 @@ public static class SqlTranslator
         {
             // RENAME [TABLE | INDEX] name TO new [FOR SYSTEM NAME short]: the table gets its new (long)
             // name; its short system name, which RPG and CL use, is a view of it.
-            var i = t[1].IsAny("TABLE", "INDEX") ? 2 : 1;
+            var i = t[1].IsAny("TABLE", "INDEX", "VIEW") ? 2 : 1;
             var to = t.FindIndex(i, x => x.Is("TO"));
             if (to < 0 || to + 1 >= t.Count) throw new Unsupported("RENAME needs TO and the new name");
             var isIndex = t[1].Is("INDEX");
-            // RENAME TABLE long TO SYSTEM NAME short: the table keeps its name; the short one is a view of it.
+            // RENAME INDEX long TO SYSTEM NAME short (as Generate SQL writes it): the index takes the short name, which
+            // RPG opens it by; a LABEL ON of the long one after it is a comment, which Sim i doesn't keep.
+            if (isIndex && to + 3 < t.Count && t[to + 1].Is("SYSTEM") && t[to + 2].Is("NAME"))
+            {
+                var index = Rewrite([new Token(T.Word, "TABLE"), .. t.Skip(i).Take(to - i)], notes, schema, out _, out _).Trim()[5..].Trim();
+                notes.Add($"the index takes its system name, {Identifier(t[to + 3]).Text.Trim('"').ToUpperInvariant()}");
+                return new SqlTranslation(SqlKind.Execute, $"ALTER INDEX {index} RENAME TO {Identifier(t[to + 3]).Text}", NoteList: notes);
+            }
+            // RENAME TABLE (or VIEW) long TO SYSTEM NAME short: it keeps its name; the short one is a view of it.
             if (!isIndex && to + 3 < t.Count && t[to + 1].Is("SYSTEM") && t[to + 2].Is("NAME"))
             {
                 var table = Rewrite([new Token(T.Word, "TABLE"), .. t.Skip(i).Take(to - i)], notes, schema, out _, out _).Trim()[5..].Trim();
