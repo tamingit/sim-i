@@ -94,7 +94,7 @@ public sealed class KeyResult
     public List<KeyAction> Actions { get; } = [];
 }
 
-public static class Keyboard
+public static partial class Keyboard
 {
     public static readonly IReadOnlyList<string> FunctionKeys =
         Enumerable.Range(1, 24).Select(n => $"F{n}").ToArray();
@@ -155,6 +155,11 @@ public static class Keyboard
     }
 
     private static int Aid(string name) => AidCodes[name];
+
+    /// <summary>The Roll Left and Roll Right AIDs, which no key sends: a selection field does (15-86).</summary>
+    public const int RollLeft = 0xd9;
+
+    public const int RollRight = 0xda;
 
     /// <summary>Keys a field-exit-required field accepts while the cursor waits on its last position.</summary>
     private static readonly HashSet<string> FieldExitKeys =
@@ -233,6 +238,8 @@ public static class Keyboard
     public static bool AidSendsData(Screen screen, int aid)
     {
         if (aid == Aid("Enter") || aid == Aid("RollUp") || aid == Aid("RollDown")) return true;
+        // Roll Left and Roll Right, which a selection field sends for cursor-sensitive scrolling (15-86).
+        if (aid is RollLeft or RollRight) return true;
         var pf = aid >= 0x31 && aid <= 0x3c ? aid - 0x30 : aid >= 0xb1 && aid <= 0xbc ? aid - 0xb0 + 12 : 0;
         if (pf == 0) return false;
         var header = screen.Header;
@@ -287,6 +294,14 @@ public static class Keyboard
 
     private static void UnlockedKey(Screen screen, Key key, KeyResult output)
     {
+        UnlockedKeyCore(screen, key, output);
+        // The selection cursor sits on a choice's first character; redraw what it moved over.
+        SnapToChoice(screen);
+        Enhanced.Refresh(screen);
+    }
+
+    private static void UnlockedKeyCore(Screen screen, Key key, KeyResult output)
+    {
         var name = NameOf(key);
         if (screen.FieldExitPending)
         {
@@ -307,13 +322,17 @@ public static class Keyboard
                 return;
             }
         }
+        if (SelectionKey(screen, key, output)) return;
         switch (key)
         {
             case CharacterKey character:
                 TypeCharacter(screen, character.Char, output);
                 return;
             case CursorKey cursor:
-                if (screen.Index(cursor.Row, cursor.Column) is int index) MoveCursor(screen, index, output);
+                if (screen.Index(cursor.Row, cursor.Column) is int index && InsideRestriction(screen, index))
+                {
+                    MoveCursor(screen, index, output);
+                }
                 return;
             case FunctionKey function when AidCodes.TryGetValue(function.Name, out var aid):
                 AidKey(screen, aid, output);
@@ -326,7 +345,6 @@ public static class Keyboard
 
     private static void EditKey(Screen screen, string name, KeyResult output)
     {
-        var size = screen.Size;
         switch (name)
         {
             case "SystemRequest":
@@ -385,18 +403,48 @@ public static class Keyboard
                 NewLine(screen, output);
                 return;
             case "Left":
-                MoveCursor(screen, (screen.Cursor - 1 + size) % size, output);
+                MoveCursor(screen, Step(screen, 0, -1), output);
                 return;
             case "Right":
-                MoveCursor(screen, (screen.Cursor + 1) % size, output);
+                MoveCursor(screen, Step(screen, 0, 1), output);
                 return;
             case "Up":
-                MoveCursor(screen, (screen.Cursor - screen.Columns + size) % size, output);
+                MoveCursor(screen, Step(screen, -1, 0), output);
                 return;
             case "Down":
-                MoveCursor(screen, (screen.Cursor + screen.Columns) % size, output);
+                MoveCursor(screen, Step(screen, 1, 0), output);
                 return;
         }
+    }
+
+    /// <summary>
+    /// The cursor moved one row or column, wrapping at the screen's edges, or at the edges
+    /// of the window its CREATE WINDOW kept the cursor inside (15-36).
+    /// </summary>
+    private static int Step(Screen screen, int rows, int columns)
+    {
+        var size = screen.Size;
+        if (screen.RestrictedWindow is not { } window)
+        {
+            return (screen.Cursor + rows * screen.Columns + columns + size) % size;
+        }
+        var (top, left, bottom, right) = Enhanced.Inside(screen, window);
+        var row = Math.Clamp(screen.Cursor / screen.Columns, top, bottom);
+        var column = Math.Clamp(screen.Cursor % screen.Columns, left, right);
+        var width = right - left + 1;
+        var height = bottom - top + 1;
+        var cell = (row - top) * width + (column - left) + rows * width + columns;
+        cell = ((cell % (width * height)) + width * height) % (width * height);
+        return (top + cell / width) * screen.Columns + left + cell % width;
+    }
+
+    /// <summary>A click outside the window the cursor is kept inside goes nowhere.</summary>
+    private static bool InsideRestriction(Screen screen, int index)
+    {
+        if (screen.RestrictedWindow is not { } window) return true;
+        var (top, left, bottom, right) = Enhanced.Inside(screen, window);
+        int row = index / screen.Columns, column = index % screen.Columns;
+        return row >= top && row <= bottom && column >= left && column <= right;
     }
 
     private static void OperatorErrorPosted(Screen screen, int code, KeyResult output)
@@ -408,8 +456,54 @@ public static class Keyboard
         output.Changed = true;
     }
 
+    /// <summary>
+    /// An input field's positions as one run: the field itself, or every segment of a
+    /// continued entry field in order, which the operator edits as a single field (15-26).
+    /// The first segment's format word applies to them all.
+    /// </summary>
+    private sealed class Run
+    {
+        public required FieldEntry First { get; init; }
+        public required List<FieldEntry> Segments { get; init; }
+        public required int[] Cells { get; init; }
+        public required FieldFormat Format { get; init; }
+
+        public int Length => Cells.Length;
+        public bool Bypass => (First.Ffw & FieldFormat.FfwBypass) != 0;
+
+        /// <summary>Positions that take data: all of them, except the sign position of a signed numeric field.</summary>
+        public int DataLength => Format.Shift == "signed-numeric" ? Cells.Length - 1 : Cells.Length;
+
+        public int OffsetOf(int index) => Array.IndexOf(Cells, index);
+
+        public byte[] Read(Screen screen) => Cells.Select(i => screen.Buffer[i]).ToArray();
+
+        public void Write(Screen screen, byte[] data)
+        {
+            for (var k = 0; k < Cells.Length; k++) screen.Buffer[Cells[k]] = data[k];
+        }
+
+        /// <summary>Sets the MDT: on every segment of a continued entry field (15-27).</summary>
+        public void Modify()
+        {
+            foreach (var segment in Segments) segment.Ffw |= FieldFormat.FfwModified;
+        }
+    }
+
+    private static Run RunOf(Screen screen, FieldEntry field)
+    {
+        var segments = screen.Segments(field);
+        return new Run
+        {
+            First = segments[0],
+            Segments = segments,
+            Cells = segments.SelectMany(s => Enumerable.Range(s.Start, s.Length)).ToArray(),
+            Format = FieldFormat.Decode(segments[0].Ffw),
+        };
+    }
+
     /// <summary>The input field at the cursor, or an operator error if there is none.</summary>
-    private static FieldEntry? InputFieldAtCursor(Screen screen, KeyResult output)
+    private static Run? InputFieldAtCursor(Screen screen, KeyResult output)
     {
         var field = screen.FieldAt(screen.Cursor);
         if (field is null || (field.Ffw & FieldFormat.FfwBypass) != 0)
@@ -417,20 +511,16 @@ public static class Keyboard
             OperatorErrorPosted(screen, OperatorError.CursorProtected, output);
             return null;
         }
-        return field;
+        return RunOf(screen, field);
     }
-
-    /// <summary>Positions that take data: all of them, except the sign position of a signed numeric field.</summary>
-    private static int DataLength(FieldEntry field, FieldFormat format) =>
-        format.Shift == "signed-numeric" ? field.Length - 1 : field.Length;
 
     private static bool IsEmpty(byte b) => b is 0 or Blank;
 
     private static void TypeCharacter(Screen screen, string input, KeyResult output)
     {
-        var field = InputFieldAtCursor(screen, output);
-        if (field is null) return;
-        var format = FieldFormat.Decode(field.Ffw);
+        var run = InputFieldAtCursor(screen, output);
+        if (run is null) return;
+        var format = run.Format;
         // A string comparison, as in JavaScript: by UTF-16 code units.
         var lowercase = string.CompareOrdinal(input, "a") >= 0 && string.CompareOrdinal(input, "z") <= 0;
         var ch = format.Monocase && lowercase ? input.ToUpperInvariant() : input;
@@ -445,17 +535,17 @@ public static class Keyboard
             output.Alarm = true;
             return;
         }
-        var offset = screen.Cursor - field.Start;
-        var last = field.Length - 1;
+        var offset = run.OffsetOf(screen.Cursor);
+        var last = run.Length - 1;
         if (format.Shift == "signed-numeric" && offset == last)
         {
             OperatorErrorPosted(screen, OperatorError.SignPosition, output);
             return;
         }
-        var data = screen.Buffer.AsSpan(field.Start, field.Length);
+        var data = run.Read(screen);
         if (screen.InsertMode)
         {
-            var end = DataLength(field, format) - 1;
+            var end = run.DataLength - 1;
             if (!IsEmpty(data[end]))
             {
                 OperatorErrorPosted(screen, OperatorError.NoRoom, output);
@@ -464,12 +554,14 @@ public static class Keyboard
             JsArrays.CopyWithin(data, offset + 1, offset, end);
         }
         data[offset] = b;
-        field.Ffw |= FieldFormat.FfwModified;
-        screen.ActiveField = field.Start;
+        run.Write(screen, data);
+        run.Modify();
+        screen.ActiveField = run.First.Start;
         output.Changed = true;
         if (offset < last)
         {
-            screen.Cursor += 1;
+            // The next position, on the next segment of a continued entry field.
+            screen.Cursor = run.Cells[offset + 1];
         }
         else if (format.FieldExitRequired)
         {
@@ -477,8 +569,8 @@ public static class Keyboard
         }
         else
         {
-            Adjust(screen, field, format);
-            LeaveField(screen, format, output);
+            Adjust(screen, run);
+            LeaveField(screen, run, output);
         }
     }
 
@@ -521,10 +613,14 @@ public static class Keyboard
     }
 
     /// <summary>Right-adjusts a field as its format word says; signed numeric fields always adjust.</summary>
-    private static void Adjust(Screen screen, FieldEntry field, FieldFormat format) =>
-        RightAdjust(screen.Buffer.AsSpan(field.Start, field.Length), format, field);
+    private static void Adjust(Screen screen, Run run)
+    {
+        var data = run.Read(screen);
+        RightAdjust(data, run.Format, run.DataLength);
+        run.Write(screen, data);
+    }
 
-    private static void RightAdjust(Span<byte> data, FieldFormat format, FieldEntry field)
+    private static void RightAdjust(Span<byte> data, FieldFormat format, int length)
     {
         byte? fill = format.Adjust == "right-zero"
             ? Zero
@@ -532,7 +628,6 @@ public static class Keyboard
                 ? Blank
                 : null;
         if (fill is not byte value) return;
-        var length = DataLength(field, format);
         var first = 0;
         while (first < length && IsEmpty(data[first])) first++;
         var end = length;
@@ -543,16 +638,15 @@ public static class Keyboard
     }
 
     /// <summary>After a field is finished: auto-enter sends Enter, otherwise the cursor goes to the next field.</summary>
-    private static void LeaveField(Screen screen, FieldFormat format, KeyResult output)
+    private static void LeaveField(Screen screen, Run run, KeyResult output)
     {
         screen.ActiveField = null;
-        if (format.AutoEnter)
+        if (run.Format.AutoEnter)
         {
             AidKey(screen, Aid("Enter"), output);
             return;
         }
-        var next = NextInputField(screen, screen.Cursor);
-        if (next is not null) screen.Cursor = next.Start;
+        if (ForwardTarget(screen, run.First) is int target) screen.Cursor = target;
     }
 
     private enum ExitVariant
@@ -564,25 +658,25 @@ public static class Keyboard
 
     private static void FieldExit(Screen screen, ExitVariant variant, KeyResult output)
     {
-        var field = InputFieldAtCursor(screen, output);
-        if (field is null) return;
-        var format = FieldFormat.Decode(field.Ffw);
+        var run = InputFieldAtCursor(screen, output);
+        if (run is null) return;
+        var format = run.Format;
         var signed = format.Shift == "signed-numeric";
         if (variant == ExitVariant.Minus && !signed && format.Shift != "numeric-only")
         {
             OperatorErrorPosted(screen, OperatorError.FieldMinus, output);
             return;
         }
-        if (format.MandatoryEnter && (field.Ffw & FieldFormat.FfwModified) == 0)
+        if (format.MandatoryEnter && (run.First.Ffw & FieldFormat.FfwModified) == 0)
         {
             OperatorErrorPosted(screen, OperatorError.MandatoryEnterExit, output);
             return;
         }
-        var length = DataLength(field, format);
+        var length = run.DataLength;
         // With field exit required pending, the cursor sits on the last character typed: keep it.
-        var from = screen.Cursor - field.Start + (screen.FieldExitPending ? 1 : 0);
+        var from = run.OffsetOf(screen.Cursor) + (screen.FieldExitPending ? 1 : 0);
         // Work on a copy so an error leaves the field as it was.
-        var work = screen.Buffer.AsSpan(field.Start, field.Length).ToArray();
+        var work = run.Read(screen);
         if (format.Adjust == "mandatory-fill" && from > 0 && from < length)
         {
             if (work.AsSpan(0, from).ContainsAnyExcept((byte)0))
@@ -592,16 +686,16 @@ public static class Keyboard
             }
         }
         if (from < length) JsArrays.Fill(work, 0, from, length);
-        RightAdjust(work, format, field);
+        RightAdjust(work, format, length);
         if (signed)
         {
-            if (variant == ExitVariant.Minus) work[field.Length - 1] = Minus;
-            else if (variant == ExitVariant.Plus) work[field.Length - 1] = Blank;
+            if (variant == ExitVariant.Minus) work[run.Length - 1] = Minus;
+            else if (variant == ExitVariant.Plus) work[run.Length - 1] = Blank;
         }
         else if (variant == ExitVariant.Minus)
         {
             // Numeric only: the zone of the low-order digit becomes D.
-            var low = field.Length - 1;
+            var low = run.Length - 1;
             while (low >= 0 && work[low] == 0) low--;
             if (low < 0 || work[low] < 0xf0 || work[low] > 0xf9)
             {
@@ -610,78 +704,92 @@ public static class Keyboard
             }
             work[low] = (byte)(0xd0 | (work[low] & 0x0f));
         }
-        work.CopyTo(screen.Buffer, field.Start);
-        field.Ffw |= FieldFormat.FfwModified;
+        run.Write(screen, work);
+        run.Modify();
         screen.FieldExitPending = false;
         output.Changed = true;
-        LeaveField(screen, format, output);
+        LeaveField(screen, run, output);
     }
 
     private static void Dup(Screen screen, KeyResult output)
     {
-        var field = InputFieldAtCursor(screen, output);
-        if (field is null) return;
-        var format = FieldFormat.Decode(field.Ffw);
+        var run = InputFieldAtCursor(screen, output);
+        if (run is null) return;
+        var format = run.Format;
         if (!format.DupEnable)
         {
             OperatorErrorPosted(screen, OperatorError.DupNotAllowed, output);
             return;
         }
-        JsArrays.Fill(screen.Buffer, DupCharacter, screen.Cursor, field.Start + DataLength(field, format));
-        field.Ffw |= FieldFormat.FfwModified;
+        var data = run.Read(screen);
+        JsArrays.Fill(data, DupCharacter, run.OffsetOf(screen.Cursor), run.DataLength);
+        run.Write(screen, data);
+        run.Modify();
         output.Changed = true;
         if (format.FieldExitRequired)
         {
-            screen.Cursor = field.Start + field.Length - 1;
+            screen.Cursor = run.Cells[^1];
             screen.FieldExitPending = true;
-            screen.ActiveField = field.Start;
+            screen.ActiveField = run.First.Start;
             return;
         }
-        Adjust(screen, field, format);
-        LeaveField(screen, format, output);
+        Adjust(screen, run);
+        LeaveField(screen, run, output);
     }
 
     private static void EraseToEnd(Screen screen, KeyResult output)
     {
-        var field = InputFieldAtCursor(screen, output);
-        if (field is null) return;
-        JsArrays.Fill(screen.Buffer, 0, screen.Cursor, field.Start + field.Length);
-        field.Ffw |= FieldFormat.FfwModified;
+        var run = InputFieldAtCursor(screen, output);
+        if (run is null) return;
+        var data = run.Read(screen);
+        JsArrays.Fill(data, 0, run.OffsetOf(screen.Cursor), run.Length);
+        run.Write(screen, data);
+        run.Modify();
         output.Changed = true;
     }
 
-    /// <summary>Clears every modified input field; their MDT stays on (page 16-9).</summary>
+    /// <summary>
+    /// Clears every modified input field; their MDT stays on (page 16-9). A modified
+    /// selection field's choices are deselected (15-87).
+    /// </summary>
     private static void EraseInput(Screen screen, KeyResult output)
     {
         foreach (var field in screen.Fields)
         {
-            if ((field.Ffw & FieldFormat.FfwBypass) == 0 && (field.Ffw & FieldFormat.FfwModified) != 0)
+            if ((field.Ffw & FieldFormat.FfwBypass) != 0 || (field.Ffw & FieldFormat.FfwModified) == 0) continue;
+            if (field.Selection is { } selection)
             {
-                JsArrays.Fill(screen.Buffer, 0, field.Start, field.Start + field.Length);
+                foreach (var choice in selection.Choices.Where(c => c.State == Choice.Selected)) choice.State = Choice.Available;
+                selection.Dirty = true;
+                continue;
             }
+            JsArrays.Fill(screen.Buffer, 0, field.Start, field.Start + field.Length);
         }
         screen.ActiveField = null;
-        var first = screen.Fields.Find(f => (f.Ffw & FieldFormat.FfwBypass) == 0);
-        screen.Cursor = first?.Start ?? 0;
+        var first = NavigationFields(screen).FirstOrDefault();
+        screen.Cursor = first is null ? 0 : screen.EntryPosition(first);
         output.Changed = true;
     }
 
     private static void DeleteCharacter(Screen screen, KeyResult output)
     {
-        var field = InputFieldAtCursor(screen, output);
-        if (field is null) return;
-        var format = FieldFormat.Decode(field.Ffw);
-        var end = field.Start + DataLength(field, format);
-        if (screen.Cursor < end)
+        var run = InputFieldAtCursor(screen, output);
+        if (run is null) return;
+        var data = run.Read(screen);
+        var end = run.DataLength;
+        var offset = run.OffsetOf(screen.Cursor);
+        if (offset < end)
         {
-            JsArrays.CopyWithin(screen.Buffer, screen.Cursor, screen.Cursor + 1, end);
-            screen.Buffer[end - 1] = 0;
+            // Later segments of a continued entry field shift back too.
+            JsArrays.CopyWithin(data, offset, offset + 1, end);
+            data[end - 1] = 0;
         }
         else
         {
-            screen.Buffer[screen.Cursor] = 0;
+            data[offset] = 0;
         }
-        field.Ffw |= FieldFormat.FfwModified;
+        run.Write(screen, data);
+        run.Modify();
         output.Changed = true;
     }
 
@@ -693,14 +801,19 @@ public static class Keyboard
             MoveCursor(screen, (screen.Cursor - 1 + screen.Size) % screen.Size, output);
             return;
         }
-        if (screen.Cursor == field.Start)
+        var run = RunOf(screen, field);
+        var offset = run.OffsetOf(screen.Cursor);
+        if (offset == 0)
         {
             // At the start of a field, go to the last position of the previous one.
-            var previous = PreviousInputField(screen, field.Start);
-            if (previous is not null) MoveCursor(screen, previous.Start + previous.Length - 1, output);
+            var previous = PreviousInputField(screen, run.First.Start);
+            if (previous is not null)
+            {
+                MoveCursor(screen, previous.IsEntry ? RunOf(screen, previous).Cells[^1] : screen.EntryPosition(previous), output);
+            }
             return;
         }
-        screen.Cursor -= 1;
+        screen.Cursor = run.Cells[offset - 1];
         DeleteCharacter(screen, output);
     }
 
@@ -715,41 +828,46 @@ public static class Keyboard
     {
         var field = screen.FieldAt(screen.Cursor);
         if (field is null || (field.Ffw & FieldFormat.FfwBypass) != 0) return;
-        var format = FieldFormat.Decode(field.Ffw);
-        var end = DataLength(field, format);
-        while (end > 0 && IsEmpty(screen.Buffer[field.Start + end - 1])) end--;
-        MoveCursor(screen, field.Start + Math.Min(end, field.Length - 1), output);
+        var run = RunOf(screen, field);
+        var data = run.Read(screen);
+        var end = run.DataLength;
+        while (end > 0 && IsEmpty(data[end - 1])) end--;
+        MoveCursor(screen, run.Cells[Math.Min(end, run.Length - 1)], output);
     }
 
     /// <summary>True when a mandatory-fill field the operator is keying has some positions still empty.</summary>
     private static bool UnfinishedMandatoryFill(Screen screen, FieldEntry? field)
     {
-        if (field is null || field.Start != screen.ActiveField) return false;
-        var format = FieldFormat.Decode(field.Ffw);
-        if (format.Adjust != "mandatory-fill") return false;
-        var data = screen.Buffer.AsSpan(field.Start, DataLength(field, format));
+        if (field is null) return false;
+        var run = RunOf(screen, field);
+        if (run.First.Start != screen.ActiveField || run.Format.Adjust != "mandatory-fill") return false;
+        var data = run.Read(screen).AsSpan(0, run.DataLength);
         return data.ContainsAnyExcept((byte)0) && data.Contains((byte)0);
     }
 
     private static void FieldAdvance(Screen screen, KeyResult output)
     {
-        if (UnfinishedMandatoryFill(screen, screen.FieldAt(screen.Cursor)))
+        var current = screen.FieldAt(screen.Cursor);
+        if (UnfinishedMandatoryFill(screen, current))
         {
             OperatorErrorPosted(screen, OperatorError.MandatoryFill, output);
             return;
         }
         screen.ActiveField = null;
-        var next = NextInputField(screen, screen.Cursor);
-        MoveCursor(screen, next?.Start ?? screen.Cursor, output);
+        int? target = current is not null && (current.Ffw & FieldFormat.FfwBypass) == 0
+            ? ForwardTarget(screen, RunOf(screen, current).First)
+            : NextInputField(screen, screen.Cursor) is { } next ? screen.EntryPosition(next) : null;
+        MoveCursor(screen, target ?? screen.Cursor, output);
     }
 
     private static void FieldBackspace(Screen screen, KeyResult output)
     {
         var current = screen.FieldAt(screen.Cursor);
         var inInput = current is not null && (current.Ffw & FieldFormat.FfwBypass) == 0;
-        if (inInput && screen.Cursor > current!.Start)
+        var run = inInput ? RunOf(screen, current!) : null;
+        if (run is not null && run.OffsetOf(screen.Cursor) > 0)
         {
-            MoveCursor(screen, current.Start, output);
+            MoveCursor(screen, run.Cells[0], output);
             return;
         }
         if (UnfinishedMandatoryFill(screen, current))
@@ -758,34 +876,92 @@ public static class Keyboard
             return;
         }
         screen.ActiveField = null;
-        var previous = PreviousInputField(screen, inInput ? current!.Start : screen.Cursor);
-        MoveCursor(screen, previous?.Start ?? screen.Cursor, output);
+        MoveCursor(screen, BackwardTarget(screen, run?.First, screen.Cursor) ?? screen.Cursor, output);
     }
 
     private static void NewLine(Screen screen, KeyResult output)
     {
         var nextRow = (screen.Cursor / screen.Columns + 1) * screen.Columns;
-        var inputs = InputFields(screen);
-        var target = inputs.Find(f => f.Start >= nextRow)?.Start ?? (inputs.Count > 0 ? inputs[0].Start : nextRow % screen.Size);
+        var inputs = NavigationFields(screen);
+        var field = inputs.Find(f => f.Start >= nextRow) ?? inputs.FirstOrDefault();
+        var target = field is not null ? screen.EntryPosition(field) : nextRow % screen.Size;
         screen.ActiveField = null;
         MoveCursor(screen, target, output);
     }
 
-    private static List<FieldEntry> InputFields(Screen screen) =>
-        screen.Fields.FindAll(f => (f.Ffw & FieldFormat.FfwBypass) == 0);
+    /// <summary>
+    /// The fields Tab, Backtab and New Line stop at: input fields and selection fields with a
+    /// choice to stop on. A continued entry field counts once, at its first segment; scroll
+    /// bars don't count.
+    /// </summary>
+    private static List<FieldEntry> NavigationFields(Screen screen) =>
+        screen.Fields.FindAll(f =>
+            (f.Ffw & FieldFormat.FfwBypass) == 0
+            && f.ScrollBar is null
+            && Screen.ContinuedPart(f) is 0 or 1
+            && (f.Selection is null || f.Selection.Choices.Any(c => c.AcceptsCursor)));
 
     /// <summary>The first input field starting after `index`, wrapping to the first one.</summary>
     private static FieldEntry? NextInputField(Screen screen, int index)
     {
-        var inputs = InputFields(screen);
+        var inputs = NavigationFields(screen);
         return inputs.Find(f => f.Start > index) ?? inputs.FirstOrDefault();
     }
 
     /// <summary>The last input field starting before `index`, wrapping to the last one.</summary>
     private static FieldEntry? PreviousInputField(Screen screen, int index)
     {
-        var inputs = InputFields(screen);
+        var inputs = NavigationFields(screen);
         return inputs.FindLast(f => f.Start < index) ?? inputs.LastOrDefault();
+    }
+
+    /// <summary>
+    /// Fields as cursor progression numbers them (15-30): every field from the top, bypass
+    /// ones too, a continued entry field and a selection field counting once and scroll bars
+    /// not at all. The first is number 1.
+    /// </summary>
+    private static List<FieldEntry> NumberedFields(Screen screen) =>
+        screen.Fields.FindAll(f => f.ScrollBar is null && Screen.ContinuedPart(f) is 0 or 1);
+
+    /// <summary>Cursor progression is ignored on a screen that resequences its fields.</summary>
+    private static bool Resequenced(Screen screen) => (JsArrays.At(screen.Header, 2) ?? 0) != 0;
+
+    /// <summary>
+    /// Where a forward field exit from `first` goes: the field its cursor progression FCW
+    /// (X'88nn') names, else the next input field.
+    /// </summary>
+    private static int? ForwardTarget(Screen screen, FieldEntry first)
+    {
+        if (!Resequenced(screen))
+        {
+            foreach (var fcw in first.Fcws)
+            {
+                if (fcw >> 8 != 0x88) continue;
+                var number = fcw & 0xff;
+                var numbered = NumberedFields(screen);
+                if (number >= 1 && number <= numbered.Count) return screen.EntryPosition(numbered[number - 1]);
+                break; // X'00' or a field that isn't there: ignored
+            }
+        }
+        var next = NextInputField(screen, first.Start);
+        return next is null ? null : screen.EntryPosition(next);
+    }
+
+    /// <summary>
+    /// Where a backward field exit goes: the field whose cursor progression FCW names the one
+    /// being left, else the previous input field (15-31).
+    /// </summary>
+    private static int? BackwardTarget(Screen screen, FieldEntry? first, int cursor)
+    {
+        if (first is not null && !Resequenced(screen))
+        {
+            var numbered = NumberedFields(screen);
+            var number = numbered.IndexOf(first) + 1;
+            var from = numbered.Find(f => f.Fcws.Any(w => w >> 8 == 0x88 && (w & 0xff) == number));
+            if (number > 0 && from is not null) return screen.EntryPosition(from);
+        }
+        var previous = PreviousInputField(screen, first?.Start ?? cursor);
+        return previous is null ? null : screen.EntryPosition(previous);
     }
 
     /// <summary>True for Enter and the command (PF) keys, which check the fields before they go (16-6, 16-8).</summary>
@@ -796,9 +972,10 @@ public static class Keyboard
     private static bool InActiveRightAdjust(Screen screen)
     {
         var field = screen.FieldAt(screen.Cursor);
-        if (field is null || field.Start != screen.ActiveField) return false;
-        var adjust = FieldFormat.Decode(field.Ffw).Adjust;
-        return adjust is "right-zero" or "right-blank";
+        if (field is null) return false;
+        var run = RunOf(screen, field);
+        if (run.First.Start != screen.ActiveField) return false;
+        return run.Format.Adjust is "right-zero" or "right-blank";
     }
 
     private static void AidKey(Screen screen, int aid, KeyResult output)
@@ -820,7 +997,8 @@ public static class Keyboard
             if (screen.Modified)
             {
                 var unentered = screen.Fields.Find(f =>
-                    (f.Ffw & FieldFormat.FfwBypass) == 0
+                    f.IsEntry
+                    && (f.Ffw & FieldFormat.FfwBypass) == 0
                     && (f.Ffw & FieldFormat.FfwModified) == 0
                     && FieldFormat.Decode(f.Ffw).MandatoryEnter);
                 if (unentered is not null)

@@ -12,13 +12,20 @@ using static SimI.Stream5250;
 namespace SimI;
 
 /// <summary>One field the client sent with a read reply. Nondisplay fields come back as asterisks.</summary>
-public sealed record ReceivedField(int Row, int Column, string Text);
+public sealed record ReceivedField(int Row, int Column, string Text)
+{
+    /// <summary>The bytes as sent: a selection field's are a choice number or a byte per choice, not text. Empty for a nondisplay field.</summary>
+    public byte[] Bytes { get; init; } = [];
+}
 
 /// <summary>One 5250 data record from the client: AID, cursor (1-based) and the modified fields.</summary>
 public sealed record ReceivedInput(int Aid, int CursorRow, int CursorColumn, IReadOnlyList<ReceivedField> Fields)
 {
     /// <summary>The text of the field at this position, or null when it was not sent.</summary>
     public string? FieldAt(int row, int column) => Fields.FirstOrDefault(f => f.Row == row && f.Column == column)?.Text;
+
+    /// <summary>The bytes of the field at this position, or null when it was not sent.</summary>
+    public byte[]? BytesAt(int row, int column) => Fields.FirstOrDefault(f => f.Row == row && f.Column == column)?.Bytes;
 }
 
 public sealed class TelnetServer : IAsyncDisposable
@@ -576,6 +583,11 @@ public sealed class TelnetServer : IAsyncDisposable
                         await AskAsync(TelnetOption.Binary);
                         await OfferAsync(TelnetOption.Binary);
                         break;
+                    case TelnetEvent.Record r when started && EnhancedQueryReply(r.Data) is { } enhanced:
+                        // The QUERY reply: nothing on the screen changes.
+                        session.State.Enhanced = enhanced;
+                        Log($"#{id} 5250 query reply: {(enhanced ? "enhanced interface" : "no enhanced interface")}");
+                        break;
                     case TelnetEvent.Record r when started && session.Job is { } running:
                         // The program is waiting on this screen: the input is its own.
                         if (ReadInput(r.Data, null) is { } reply)
@@ -628,6 +640,8 @@ public sealed class TelnetServer : IAsyncDisposable
                 // 3477 and 3180 displays show 27 x 132 as well as 24 x 80.
                 session.State = new JobState(device!, terminal is not null && (terminal.Contains("3477") || terminal.Contains("3180")));
                 await SendAsync(StartupRecord("I902", device!), "startup response I902");
+                // As the IBM i does: a 5250 QUERY, whose reply says whether the display has the enhanced interface.
+                await SendAsync(HostRecord(0x03, Query), "5250 query");
                 await SendAsync(Show(Screen.SignOn, null, session), $"screen {Screen.SignOn}");
             }
         }
@@ -800,7 +814,7 @@ public sealed class TelnetServer : IAsyncDisposable
             var text = Ebcdic.Decode(data.AsSpan(start, i - start)).Replace('\0', ' ').TrimEnd();
             var hidden = secret?.Invoke(row, column) ?? false;
             if (hidden) secrets[(row, column)] = text;
-            fields.Add(new ReceivedField(row, column, hidden ? new string('*', text.Length) : text));
+            fields.Add(new ReceivedField(row, column, hidden ? new string('*', text.Length) : text) { Bytes = hidden ? [] : data[start..i] });
         }
         var input = new ReceivedInput(data[2], data[0], data[1], fields);
         lock (_gate) _inputs.Add(input);

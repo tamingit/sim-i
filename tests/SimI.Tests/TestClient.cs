@@ -18,16 +18,17 @@ internal sealed class TestClient : IAsyncDisposable
     private Task _pump = Task.CompletedTask;
     private Stream? _stream;
 
-    public TestClient(string? device)
+    /// <param name="enhanced">Declare the enhanced user interface in the QUERY reply, as ACS and GreenGlow (with its connection's setting) do.</param>
+    public TestClient(string? device, bool enhanced = false)
     {
-        _connection = new Connection(new ConnectionConfig { TerminalType = "IBM-3477-FC", DeviceName = device });
+        _connection = new Connection(new ConnectionConfig { TerminalType = "IBM-3477-FC", DeviceName = device, Enhanced = enhanced });
     }
 
     public bool HostClosed { get; private set; }
 
-    public static async Task<TestClient> ConnectAsync(TelnetServer host, string? device)
+    public static async Task<TestClient> ConnectAsync(TelnetServer host, string? device, bool enhanced = false)
     {
-        var client = new TestClient(device);
+        var client = new TestClient(device, enhanced);
         await client._tcp.ConnectAsync("127.0.0.1", host.Port);
         client._stream = client._tcp.GetStream();
         client._pump = Task.Run(client.PumpAsync);

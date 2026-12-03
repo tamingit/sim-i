@@ -64,15 +64,18 @@ public static class Reply
                 output.Add((byte)row);
                 output.Add((byte)(field.Start % screen.Columns + 1));
             }
-            output.AddRange(FieldBytes(screen, field, style, sensitive.Contains(field)));
+            var segments = screen.Segments(field);
+            output.AddRange(FieldBytes(screen, field, segments, style, segments.Any(sensitive.Contains)));
         }
-        static bool IsModified(FieldEntry f) => (f.Ffw & FieldFormat.FfwModified) != 0;
+        // A continued entry field's segments go as one field, with no SBA between them (15-27).
+        var fields = screen.Fields.Where(f => screen.Segments(f)[0] == f).ToList();
+        bool IsModified(FieldEntry f) => screen.Segments(f).Any(s => (s.Ffw & FieldFormat.FfwModified) != 0);
         switch (command)
         {
             case ReadCommand.ReadInputFields:
                 if (screen.Modified && Keyboard.AidSendsData(screen, aid))
                 {
-                    foreach (var f in screen.Fields) Add(f, FieldStyle.Input);
+                    foreach (var f in fields) Add(f, FieldStyle.Input);
                 }
                 break;
             case ReadCommand.ReadMdtFields:
@@ -80,17 +83,17 @@ public static class Reply
                 if (Keyboard.AidSendsData(screen, aid))
                 {
                     var style = command == ReadCommand.ReadMdtFields ? FieldStyle.Mdt : FieldStyle.MdtAlternate;
-                    foreach (var f in screen.Fields.Where(IsModified).ToList()) Add(f, style);
+                    foreach (var f in fields.Where(IsModified)) Add(f, style);
                 }
                 break;
             case ReadCommand.ReadImmediate:
                 if (screen.Modified)
                 {
-                    foreach (var f in screen.Fields) Add(f, FieldStyle.Input);
+                    foreach (var f in fields) Add(f, FieldStyle.Input);
                 }
                 break;
             case ReadCommand.ReadModifiedImmediateAlternate:
-                foreach (var f in screen.Fields.Where(IsModified).ToList()) Add(f, FieldStyle.MdtAlternate);
+                foreach (var f in fields.Where(IsModified)) Add(f, FieldStyle.MdtAlternate);
                 break;
         }
         return output.ToArray();
@@ -102,15 +105,20 @@ public static class Reply
     /// - mdt: trailing nulls stripped, leading and embedded nulls as blanks;
     /// - mdt-alternate: trailing nulls stripped, other nulls kept.
     /// A signed numeric field never sends its sign position: a minus there sets the zone of
-    /// the digit before it to D. A blanked field sends blanks for its whole length.
+    /// the digit before it to D. A blanked field sends blanks for its whole length. A
+    /// continued entry field's segments are one field. Selection fields and scroll bars send
+    /// their own data, the same for every READ (15-67, 15-92).
     /// </summary>
-    private static byte[] FieldBytes(Screen screen, FieldEntry field, FieldStyle style, bool blanked)
+    private static byte[] FieldBytes(Screen screen, FieldEntry field, List<FieldEntry> segments, FieldStyle style, bool blanked)
     {
+        if (field.Selection is { } selection) return Enhanced.InboundData(selection);
+        if (field.ScrollBar is not null) return new byte[4];
+        var cells = segments.SelectMany(s => Enumerable.Range(s.Start, s.Length)).ToArray();
         var signed = FieldFormat.Decode(field.Ffw).Shift == "signed-numeric";
-        var length = signed ? field.Length - 1 : field.Length;
+        var length = signed ? cells.Length - 1 : cells.Length;
         if (blanked) return Enumerable.Repeat(BlankByte, Math.Max(length, 0)).ToArray();
-        var data = JsArrays.Sub(screen.Buffer, field.Start, field.Start + length).ToArray();
-        if (signed && JsArrays.At(screen.Buffer, field.Start + length) == Minus && length > 0)
+        var data = cells.Take(Math.Max(length, 0)).Select(i => screen.Buffer[i]).ToArray();
+        if (signed && length > 0 && screen.Buffer[cells[length]] == Minus)
         {
             var last = data[length - 1];
             if (last >= 0xf0 && last <= 0xf9) data[length - 1] = (byte)(0xd0 | (last & 0x0f));
@@ -152,7 +160,7 @@ public static class Reply
             notes.Add("field resequencing");
         }
         if (fcws.Any(w => w >> 8 == 0x84)) notes.Add("transparent fields");
-        if (fcws.Any(w => w >= 0x8601 && w <= 0x8603)) notes.Add("continued fields");
+        if (fcws.Contains(0x8680)) notes.Add("word wrap fields");
         return notes;
     }
 }

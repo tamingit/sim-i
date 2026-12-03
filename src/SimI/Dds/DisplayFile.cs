@@ -21,6 +21,20 @@ internal sealed record Condition(IReadOnlyList<IReadOnlyList<(int Indicator, boo
 /// <summary>A key the user may press: its AID byte, the response indicator it sets (0: none), and whether it's a CA key, which returns no data.</summary>
 internal sealed record FunctionKey(int Aid, int Indicator, bool Attention, Condition When);
 
+/// <summary>SNGCHCFLD, MLTCHCFLD or PSHBTNFLD: the kind of selection field.</summary>
+internal enum SelectionKind
+{
+    Single,
+    Multiple,
+    PushButtons,
+}
+
+/// <summary>
+/// CHOICE or PSHBTNCHC: a choice's number, its text (without the &gt; that marks a mnemonic),
+/// the mnemonic's place in the text, the AID a push button sends (CAnn or CFnn) and when it's shown.
+/// </summary>
+internal sealed record SelectionChoice(int Number, string Text, int? Mnemonic, int? Aid, Condition When);
+
 internal sealed class DisplayField
 {
     /// <summary>The field's name, or null for a constant.</summary>
@@ -104,6 +118,38 @@ internal sealed class DisplayField
 
     public bool Input => Usage is 'I' or 'B';
 
+    /// <summary>SNGCHCFLD, MLTCHCFLD or PSHBTNFLD: a selection field. Its value is the chosen choice's number (0 for none), or for MLTCHCFLD how many are chosen.</summary>
+    public SelectionKind? Selection { get; set; }
+
+    public List<SelectionChoice> Choices { get; } = [];
+
+    /// <summary>CHCCTL: the program-to-system field that says whether each choice (by number) is available (0), selected (1) or not available (2).</summary>
+    public Dictionary<int, string> ChoiceControls { get; } = [];
+
+    /// <summary>*NUMROW or *NUMCOL of a selection field (0: not given), and *GUTTER: the blanks between columns.</summary>
+    public int ChoiceRows { get; set; }
+    public int ChoiceColumns { get; set; }
+    public int ChoiceGutter { get; set; } = 2;
+
+    /// <summary>*AUTOENT: choosing sends Enter (always for push buttons). *AUTOSLT: Enter chooses the choice under the cursor.</summary>
+    public bool AutoEnter { get; set; }
+    public bool AutoSelect { get; set; }
+
+    /// <summary>*RSTCSR on a selection field: the cursor keys don't leave it.</summary>
+    public bool ChoiceRestrictCursor { get; set; }
+
+    /// <summary>ENTFLDATR: how the field looks while the cursor is in it (its color and display attributes; none given: reverse image).</summary>
+    public (string? Color, IReadOnlyList<string> Attributes)? EntryAttributes { get; set; }
+
+    /// <summary>FLDCSRPRG: the field the cursor goes to from this one with Field Exit or Tab.</summary>
+    public string? CursorNext { get; set; }
+
+    /// <summary>CNTFLD: the field goes on over lines this many positions wide.</summary>
+    public int ContinuedWidth { get; set; }
+
+    /// <summary>The lines a continued field (CNTFLD) takes: its positions over the width, rounded up.</summary>
+    public int Lines => ContinuedWidth > 0 ? (Length + ContinuedWidth - 1) / ContinuedWidth : 1;
+
     /// <summary>How many columns the field takes on the screen.</summary>
     public int Width => Text is not null ? Text.Length
         : System is not null ? SystemWidth
@@ -131,6 +177,12 @@ internal sealed record Window(int Row, int Column, int Lines, int Positions)
     public string? BorderColor { get; init; }
     public IReadOnlyList<string> BorderAttributes { get; init; } = [];
     public string BorderCharacters { get; init; } = "...::.:.";
+
+    /// <summary>*RSTCSR (the default) or *NORSTCSR: whether the cursor keys stay inside the window.</summary>
+    public bool RestrictCursor { get; init; } = true;
+
+    /// <summary>WDWBORDER gave its characters (*CHAR); otherwise the display's own are used.</summary>
+    public bool OwnCharacters { get; init; }
 
     /// <summary>WDWTITLE: the title in the top border, and its color.</summary>
     public string? Title { get; init; }
@@ -253,7 +305,7 @@ internal sealed class DisplayFile(string name)
     private static readonly HashSet<string> Ignored =
     [
         "INDARA", "PRINT", "HELP", "ALTHELP", "MSGLOC", "CHGINPDFT", "ERRSFL", "OPENPRT", "OVRDTA", "OVRATR", "KEEP",
-        "BLINK", "TEXT", "RTNDTA", "ALIAS", "DFTVAL", "BLKFOLD", "AUTO", "INDTXT", "FLDCSRPRG", "LOCK", "FRCDTA", "ERASEINP",
+        "BLINK", "TEXT", "RTNDTA", "ALIAS", "DFTVAL", "BLKFOLD", "AUTO", "INDTXT", "LOCK", "FRCDTA", "ERASEINP",
         "INZRCD", "UNLOCK", "MDTOFF", "LOGINP", "LOGOUT", "HLPRTN", "HLPTITLE", "HLPCLR", "SFLCSRRRN", "SFLMODE", "SFLLIN", "CHRID", "NOCCSID",
         "ERASE", "HOME", "CLEAR", "SETOF", "SETOFF", "ALWROL", "USRDSPMGT", "ALTPAGEUP", "ALTPAGEDWN", "RETKEY", "RETCMDKEY",
         "RMVWDW", "USRRSTDSP", "WDWRSTDSP", "SFLMSGKEY", "SFLPGMQ", "TRNSPY", "CPI", "LPI", "FONT", "UNDERLINE", "HIGHLIGHT",
@@ -261,8 +313,10 @@ internal sealed class DisplayFile(string name)
         // Help, taken with no help to show.
         "HLPARA", "HLPPNLGRP", "HLPRCD", "HLPDOC", "HLPSCHIDX", "HLPID", "HLPSEQ", "HLPEXCLD", "HLPFULL", "HLPBDY", "HLPSHELF", "HLPCMDKEY", "HLPARA",
         // What a 5250 emulator does for itself, or makes no difference to what's shown.
-        "ENTFLDATR", "MSGALARM", "PUTRETAIN", "MOUBTN", "VLDCMDKEY", "DLTEDT", "EXTIND", "DUP", "DATFMT", "DATSEP", "TIMFMT", "TIMSEP", "SFLRNA",
+        "MSGALARM", "PUTRETAIN", "MOUBTN", "VLDCMDKEY", "DLTEDT", "EXTIND", "DUP", "DATFMT", "DATSEP", "TIMFMT", "TIMSEP", "SFLRNA",
         "BARCODE", "MAPVAL", "SFLSCROLL", "SFLRTNSEL", "CSRINPONLY", "MNUCNL", "CHGINPDFT", "BLANKS",
+        // A selection field's colors and accelerator keys: the display's own are used.
+        "CHCAVAIL", "CHCUNAVAIL", "CHCSLT", "CHCACCEL",
     ];
 
     /// <summary>The values of VALUES, RANGE and COMP: quoted ones unquoted, numbers as they are.</summary>
@@ -732,25 +786,26 @@ internal sealed class DisplayFile(string name)
                 {
                     // *NOMSGLIN, *MSGLIN, *RSTCSR, *NORSTCSR: where the window's messages go, and the cursor: taken.
                     var words = Words().Where(w => !w.StartsWith('*') || w.Equals("*DFT", StringComparison.OrdinalIgnoreCase)).ToArray();
+                    var restrict = !Words().Any(w => w.Equals("*NORSTCSR", StringComparison.OrdinalIgnoreCase));
                     var numbers = words.Select(w => int.TryParse(w, out var n) ? n : -1).ToList();
                     if (numbers is [var top, var left, var lines, var positions] && numbers.All(n => n > 0))
                     {
                         if (top + lines + 1 > Rows || left + positions + 3 > Columns) throw No($"WINDOW({argument}): the window doesn't fit on the screen, so it");
-                        record.Window = new Window(top, left, lines, positions);
+                        record.Window = new Window(top, left, lines, positions) { RestrictCursor = restrict };
                         return;
                     }
                     // WINDOW(&line &position lines positions): the program says where; WINDOW(*DFT lines positions): by the cursor.
                     if (words.Length >= 3 && words[0].Equals("*DFT", StringComparison.OrdinalIgnoreCase)
                         && int.TryParse(words[1], out var defaultLines) && int.TryParse(words[2], out var defaultPositions))
                     {
-                        record.Window = new Window(1, 1, defaultLines, defaultPositions);
+                        record.Window = new Window(1, 1, defaultLines, defaultPositions) { RestrictCursor = restrict };
                         record.WindowPlace = (null, null);
                         return;
                     }
                     if (words.Length >= 4 && words[0].StartsWith('&') && words[1].StartsWith('&')
                         && int.TryParse(words[2], out var placedLines) && int.TryParse(words[3], out var placedPositions))
                     {
-                        record.Window = new Window(1, 1, placedLines, placedPositions);
+                        record.Window = new Window(1, 1, placedLines, placedPositions) { RestrictCursor = restrict };
                         record.WindowPlace = (words[0][1..].ToUpperInvariant(), words[1][1..].ToUpperInvariant());
                         return;
                     }
@@ -820,7 +875,7 @@ internal sealed class DisplayFile(string name)
                     {
                         if (what == "*COLOR") window = window with { BorderColor = value.ToUpperInvariant() };
                         else if (what == "*DSPATR") window = window with { BorderAttributes = value.ToUpperInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries) };
-                        else if (what == "*CHAR" && value.Length >= 8) window = window with { BorderCharacters = value[..8] };
+                        else if (what == "*CHAR" && value.Length >= 8) window = window with { BorderCharacters = value[..8], OwnCharacters = true };
                     }
                     record.Window = window;
                     return;
@@ -1004,6 +1059,90 @@ internal sealed class DisplayFile(string name)
                 return;
             case "VALUES":
                 field.AllowedValues.AddRange(Values(argument));
+                return;
+            case "SNGCHCFLD" or "MLTCHCFLD" or "PSHBTNFLD":
+                if (field.Name is null || !field.Numeric || field.Decimals != 0 || field.Length > 2) throw No($"{keyword} on a field that isn't 1 or 2 digits, zero decimals,");
+                field.Selection = keyword switch { "SNGCHCFLD" => SelectionKind.Single, "MLTCHCFLD" => SelectionKind.Multiple, _ => SelectionKind.PushButtons };
+                field.AutoEnter = keyword == "PSHBTNFLD";
+                foreach (var (what, value) in Groups(argument))
+                {
+                    switch (what)
+                    {
+                        case "*NUMROW" or "*NUMCOL" or "*GUTTER":
+                        {
+                            var n = int.TryParse(value, out var number) && number >= 0 ? number : throw No($"{keyword}({what} {value})");
+                            if (what == "*NUMROW") field.ChoiceRows = n;
+                            else if (what == "*NUMCOL") field.ChoiceColumns = n;
+                            else field.ChoiceGutter = n;
+                            break;
+                        }
+                        case "*AUTOENT" or "*AUTOENTNN": field.AutoEnter = true; break;
+                        case "*NOAUTOENT": field.AutoEnter = keyword == "PSHBTNFLD"; break;
+                        case "*AUTOSLT" or "*AUTOSLTENH": field.AutoSelect = true; break;
+                        case "*NOAUTOSLT": field.AutoSelect = false; break;
+                        case "*RSTCSR": field.ChoiceRestrictCursor = true; break;
+                        case "*NORSTCSR": field.ChoiceRestrictCursor = false; break;
+                        // Indicators and their characters, and mouse settings: the display's own.
+                        case "*SLTIND" or "*NOSLTIND" or "*NOMNEMONIC" or "*NUMMNEMONIC" or "*NOAUTOEXIT" or "*AUTOEXIT" or "*DSPATR": break;
+                        default: throw No($"{keyword}({what})");
+                    }
+                }
+                return;
+            case "CHOICE" or "PSHBTNCHC":
+            {
+                // CHOICE(number 'text' [*SPACEB]) or PSHBTNCHC(number 'text' [CAnn or CFnn]).
+                var quote = argument.IndexOf('\'');
+                if (field.Name is null || quote < 0 || !int.TryParse(argument[..quote].Trim(), out var number) || number is < 1 or > 99)
+                    throw No($"{keyword}({argument})");
+                var shown = Quoted(argument, ref quote);
+                int? aid = null;
+                foreach (var word in argument[quote..].Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(w => w.ToUpperInvariant()))
+                {
+                    if (word.Length == 4 && word[..2] is "CA" or "CF" && int.TryParse(word[2..], out var pressed) && pressed is >= 1 and <= 24) aid = Aid(pressed);
+                    else if (word != "*SPACEB") throw No($"{keyword}({argument})");
+                }
+                // > before a letter makes it the choice's mnemonic; >> is a >.
+                int? mnemonic = null;
+                var text = new System.Text.StringBuilder();
+                for (var i = 0; i < shown.Length; i++)
+                {
+                    if (shown[i] == '>' && i + 1 < shown.Length && shown[i + 1] == '>') text.Append(shown[++i]);
+                    else if (shown[i] == '>' && mnemonic is null && i + 1 < shown.Length) mnemonic = text.Length;
+                    else text.Append(shown[i]);
+                }
+                field.Choices.Add(new SelectionChoice(number, text.ToString(), mnemonic, aid, when));
+                return;
+            }
+            case "CHCCTL":
+            {
+                // CHCCTL(choice-number &control-field [&message-field]).
+                if (Words() is not [var choiceNumber, var control, ..] || !int.TryParse(choiceNumber, out var number) || !control.StartsWith('&'))
+                    throw No($"CHCCTL({argument})");
+                field.ChoiceControls[number] = control[1..].ToUpperInvariant();
+                return;
+            }
+            case "ENTFLDATR":
+            {
+                string? color = null;
+                var attributes = new List<string>();
+                foreach (var (what, value) in Groups(argument))
+                {
+                    if (what == "*COLOR") color = value.ToUpperInvariant();
+                    else if (what == "*DSPATR") attributes.AddRange(value.ToUpperInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+                    else if (what is "GRN" or "WHT" or "RED" or "TRQ" or "YLW" or "PNK" or "BLU") color = what;
+                    else if (what is "HI" or "RI" or "UL" or "BL" or "CS") attributes.Add(what);
+                    else if (what is not ("*CURSOR" or "*NOCURSOR")) throw No($"ENTFLDATR({argument})");
+                }
+                field.EntryAttributes = (color, attributes);
+                return;
+            }
+            case "FLDCSRPRG":
+                field.CursorNext = Words() is [var next] ? next.ToUpperInvariant() : throw No($"FLDCSRPRG({argument})");
+                return;
+            case "CNTFLD":
+                field.ContinuedWidth = int.TryParse(argument.Trim(), out var width) && width >= 1 && field.Name is not null && !field.Numeric
+                    ? width
+                    : throw No($"CNTFLD({argument}) on a field that isn't a named character field");
                 return;
             case "RANGE":
                 if (Values(argument) is not [var low, var high]) throw No($"RANGE({argument})");

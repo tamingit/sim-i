@@ -38,8 +38,11 @@ public static class Query
         && data[4] == Class5250
         && data[5] == TypeQuery;
 
-    /// <summary>The complete QUERY reply record, framed for Telnet.</summary>
-    public static byte[] EncodeQueryReply(TerminalModel terminal)
+    /// <summary>
+    /// The complete QUERY reply record, framed for Telnet. With `enhanced`, it declares the
+    /// enhanced user interface: windows, selection fields, scroll bars and their FCWs.
+    /// </summary>
+    public static byte[] EncodeQueryReply(TerminalModel terminal, bool enhanced = false)
     {
         var model = terminal.Model.Length > 0 && terminal.Model.All(char.IsAsciiDigit)
             ? terminal.Model.PadLeft(3, '0')
@@ -52,8 +55,10 @@ public static class Query
         capabilities[0] = 0x20 | 0x02 | 0x01;
         // Byte 1: 27 x 132 (bit 2), 24 x 80 (bit 3, always set), colour (bits 6-7 = 01).
         capabilities[1] = (byte)((terminal.Wide ? 0x20 : 0) | 0x10 | (terminal.Colour ? 0x01 : 0));
-        // Bytes 2-21 stay zero: no extended attributes, graphics, GUI (enhanced) constructs,
-        // image/fax or grid lines. Declare enhanced support only once the client handles it.
+        // Byte 4: with `enhanced`, the enhanced user interface commands and FCWs (bit 6) and
+        // WRITE ERROR CODE TO WINDOW (bit 7), as GreenGlow declares them.
+        if (enhanced) capabilities[4] = 0x02 | 0x01;
+        // The other bytes stay zero: no extended attributes, graphics, image/fax or grid lines.
 
         List<byte> field =
         [

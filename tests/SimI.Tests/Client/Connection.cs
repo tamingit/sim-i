@@ -13,6 +13,9 @@ public sealed record ConnectionConfig
 
     public string? DeviceName { get; init; }
 
+    /// <summary>Declare the enhanced user interface in the QUERY reply (Enhanced.cs).</summary>
+    public bool Enhanced { get; init; }
+
     /// <summary>Record the session for offline replay (dev only).</summary>
     public RecordingOptions? Recording { get; init; }
 }
@@ -197,6 +200,8 @@ public sealed class Connection
     private bool _inUseReported;
     private bool _stuckReported;
 
+    private readonly bool _enhanced;
+
     public Connection(ConnectionConfig config)
     {
         if (!Query.Terminals.TryGetValue(config.TerminalType, out var terminal))
@@ -210,6 +215,7 @@ public sealed class Connection
         Terminal = terminal;
         _deviceName = config.DeviceName;
         _negotiator = new TelnetNegotiator(new NegotiationConfig(terminal.TerminalType, config.DeviceName));
+        _enhanced = config.Enhanced;
         _recording = config.Recording is { } options ? new SessionRecording(new Recorder(options.Now)) : null;
         _blank = config.Recording?.Blank ?? Blank.None;
     }
@@ -370,7 +376,7 @@ public sealed class Connection
         switch (request)
         {
             case HostRequest.Query:
-                Send(result, OutboundKind.QueryReply, Client.Query.EncodeQueryReply(Terminal));
+                Send(result, OutboundKind.QueryReply, Client.Query.EncodeQueryReply(Terminal, _enhanced));
                 result.Events.Add(new ConnectionEvent.QueryAnswered());
                 return;
             case HostRequest.CancelInvite:
