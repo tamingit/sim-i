@@ -405,7 +405,8 @@ public sealed class TelnetServer : IAsyncDisposable
                 if (next.Screen is null)
                 {
                     session.Job = null;
-                    Log($"#{id} program ended{(next.Failed ? " in error" : "")}");
+                    // Why it failed, as the session shows it: the log is where it's looked for afterwards.
+                    Log($"#{id} program ended{(next.Failed ? $" in error{(next.Message is { Length: > 0 } why ? $": {why}" : "")}" : "")}");
                     session.Run?.Finish(!next.Failed, next.Message);
                     session.Run = null;
                     if (session.SignOffAfter)
