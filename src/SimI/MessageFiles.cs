@@ -80,7 +80,7 @@ public sealed partial class Machine
         {
             var file = qualified[..10].Trim();
             var library = qualified[10..20].Trim();
-            var described = file.Length == 0 ? null : MessageTemplate(id, library.Length > 0 && !library.StartsWith('*') ? $"{library}/{file}" : file);
+            var described = file.Length == 0 ? null : MessageTemplate(id, library.Length > 0 && !library.StartsWith('*') ? $"{library}/{file}" : file, host.State);
             text = described is null ? id : System.Text.RegularExpressions.Regex.Replace(described, @"&1\b", data.Trim()).Replace("&2", "").TrimEnd();
             text = System.Text.RegularExpressions.Regex.Replace(text, @"&\d+", "");
         }
@@ -88,17 +88,20 @@ public sealed partial class Machine
     }
 
     /// <summary>A message's text with its data in &1 (the rest blank); null when there's no such message.</summary>
-    internal string? MessageTemplateText(string id, string messageFile, string data)
+    internal string? MessageTemplateText(string id, string messageFile, string data, JobState? job = null)
     {
-        if (MessageTemplate(id, messageFile.Replace("*LIBL/", "", StringComparison.OrdinalIgnoreCase)) is not { } text) return null;
+        if (MessageTemplate(id, messageFile.Replace("*LIBL/", "", StringComparison.OrdinalIgnoreCase), job) is not { } text) return null;
         text = System.Text.RegularExpressions.Regex.Replace(text, @"&1\b", data.Trim());
         return System.Text.RegularExpressions.Regex.Replace(text, @"&\d+", "").TrimEnd();
     }
 
     /// <summary>A message's text as its message file has it, with its substitution variables.</summary>
-    private string? MessageTemplate(string id, string messageFile)
+    private string? MessageTemplate(string id, string messageFile, JobState? job = null)
     {
         var (library, name) = Qualified(messageFile);
+        // OVRMSGF: the message file in its place first, then (for a message it hasn't) this one, as on an IBM i.
+        if (job is not null && job.MessageFileOverrides.TryGetValue(name, out var instead)
+            && MessageTemplate(id, instead) is { } overridden) return overridden;
         return Store.FindObject(library, name, "*MSGF") is { } file && Descriptions(file).TryGetValue(id, out var description) ? description.Text : null;
     }
 
